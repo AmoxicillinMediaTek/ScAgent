@@ -1,0 +1,2789 @@
+import {
+  ArrowDownToLine,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Ellipsis,
+  Folder,
+  GitFork,
+  Pencil,
+  Plus,
+  RotateCcw,
+  Trash2,
+  X,
+} from "lucide-preact";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import type { AgentController, CommandPanelData } from "../app/agentController";
+import type { ComposerRequest } from "../app/agentActions";
+import type { Mailbox } from "../core/events";
+import { PERMISSION_MODES } from "../core/schema";
+import { parseMcpHeadersText, type McpServerConfig } from "../mcp/config";
+import type { McpServerStatus } from "../mcp/manager";
+import type {
+  ChatSummary,
+  MutationDecision,
+  MutationRequest,
+  ProviderId,
+  PublicAgentState,
+  WorkspaceInfo,
+} from "../core/types";
+import {
+  isLoopbackUrl,
+  isLocalUrl,
+  probeOpenAIModels,
+  type CustomEndpoint,
+} from "../providers/customEndpoints";
+import { providerDescriptors } from "../providers/providerRegistry";
+import { thinkingLevelsFor } from "../providers/thinkingLevels";
+import { backActionId, useBackAction } from "./actionStack";
+import { Collapse } from "./Collapse";
+import { Combobox } from "./Combobox";
+import { Composer, UserMessage, type ComposerHandle } from "./Composer";
+import { CopyButton, copyText } from "./CopyButton";
+import { MessageAction, MessageMeta, VersionSwitcher } from "./MessageMeta";
+import { ErrorNotice } from "./ErrorNotice";
+import { fadeInUp, fadeSlide } from "./motion";
+import { Markdown } from "./markdown";
+import { Sheet } from "./Sheet";
+import { TreeSheet } from "./TreeSheet";
+import { newestOffBranch, promptVersions, type PromptVersions } from "./sessionTree";
+import { buildTurns, formatWorkDuration, turnDurationMs, type ChatTurn } from "./transcript";
+import { useChatScroll } from "./useChatScroll";
+import { AskCard } from "./AskCard";
+import { TaskSheet, TaskTray, taskStatusLine } from "./TaskTray";
+import { ChangedFiles } from "./ChangedFiles";
+import { shareFileIconStyles } from "./hostIcons";
+import { WorkingIndicator, WorkLog } from "./WorkLog";
+import { openCustomTab } from "../platform/authTab";
+import { previewImageInAcode } from "../platform/deviceImage";
+import { pickAcodeSelect } from "../platform/acodeSelect";
+import { modelAcceptsImages } from "../platform/promptImages";
+import { draftFromParts, promptTextFromDraft, type ComposerDraft } from "./composerDraft";
+import { parseSlashCommand } from "../core/slashCommands";
+import { showToast } from "../platform/toast";
+import { useProviderCredential } from "./useProviderCredential";
+import { CHATGPT_USAGE_URL, type ChatGPTRegistration } from "../providers/chatgptOAuth";
+import { AgentIcon } from "./AgentIcon";
+
+type Props = {
+  controller: AgentController;
+  onActiveChatChange?: (chatId: string) => void;
+  /** Requests from the editor and terminal menus. */
+  inbox?: Mailbox<ComposerRequest>;
+};
+
+export function App({ controller, onActiveChatChange, inbox }: Props) {
+  const [state, setState] = useState<PublicAgentState>(controller.state);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [piSettingsOpen, setPiSettingsOpen] = useState(false);
+  const [configView, setConfigView] = useState<"main" | "models" | null>(null);
+  const [chatsOpen, setChatsOpen] = useState(false);
+  const [commandPanel, setCommandPanel] = useState<CommandPanelData | null>(null);
+  const [treeMode, setTreeMode] = useState<"tree" | "fork" | null>(null);
+  const [preview, setPreview] = useState<{
+    name: string;
+    content: string;
+    encoding?: "text" | "base64";
+  } | null>(null);
+  const [tasksOpen, setTasksOpen] = useState(false);
+  const [dismissedTray, setDismissedTray] = useState("");
+  const [resuming, setResuming] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<ComposerHandle>(null);
+  const shellRef = useRef<HTMLDivElement>(null);
+  // File rows use Acode's own (or the icon theme's) file icons inside the tab's shadow root.
+  useEffect(() => (shellRef.current ? shareFileIconStyles(shellRef.current) : undefined), []);
+  const bindingReady = useRef(false);
+
+  useEffect(() => controller.changes.subscribe(setState), [controller]);
+  useEffect(() => {
+    if (!bindingReady.current) {
+      bindingReady.current = true;
+      return;
+    }
+    if (state.activeChatId) onActiveChatChange?.(state.activeChatId);
+  }, [state.activeChatId, onActiveChatChange]);
+  const connected = useProviderCredential(
+    controller,
+    state.settings.providerId,
+    state.settings.customEndpoints,
+  );
+  const provider = controller.listProviders().find((item) => item.id === state.settings.providerId);
+  const providerName = provider?.name ?? state.settings.providerId;
+  const running = state.status === "running";
+  const waitingOnAsk = Boolean(state.questionnaire);
+  const workingLabel = state.retry
+    ? `Connection interrupted · retrying ${state.retry.attempt} of ${state.retry.maxAttempts}`
+    : waitingOnAsk
+      ? "Waiting for your answer"
+      : taskStatusLine(state.tasks);
+  const trayKey = `${state.activeChatId ?? ""}:${state.tasks.map((task) => task.id).join(",")}`;
+  useEffect(() => {
+    setDismissedTray("");
+  }, [state.activeChatId]);
+  const streamingKey =
+    state.streamingMessage?.content
+      .map((block) =>
+        block.type === "thinking"
+          ? `thinking:${block.thinking.length}`
+          : block.type === "text"
+            ? `text:${block.text.length}`
+            : `tool:${block.id}`,
+      )
+      .join(",") ?? "";
+  const followKey = `${state.activeChatId}:${state.messages.length}:${running ? "run" : "idle"}:${streamingKey}:${state.queued.length}:${state.compacting ? "c" : ""}:${state.activities.length}:${state.activities.at(-1)?.status ?? ""}:${state.approval?.id ?? ""}:${state.questionnaire?.id ?? ""}:${state.recovery?.kind ?? ""}:${state.retry?.attempt ?? ""}`;
+  const { showLatest, jumpToLatest, pin, captureThread } = useChatScroll(scrollRef, followKey);
+
+  const turns = useMemo(() => {
+    const built = buildTurns(
+      state.messages,
+      running ? state.streamingMessage : undefined,
+      state.activities,
+      running,
+    );
+    if (!state.settings.hideThinkingBlock) return built;
+    return built.map((turn) => ({
+      ...turn,
+      work: turn.work.filter((item) => item.type !== "thinking"),
+    }));
+  }, [
+    state.messages,
+    state.streamingMessage,
+    state.activities,
+    state.settings.hideThinkingBlock,
+    running,
+  ]);
+
+  /**
+   * The earlier prompt loaded into the composer for editing, and the draft it set aside. The
+   * chat does not change until the edit is sent; Cancel puts the set-aside draft back.
+   */
+  const [editing, setEditing] = useState<{
+    turnId: string;
+    entryId: string;
+    saved: ComposerDraft;
+  }>();
+  useEffect(() => setEditing(undefined), [state.activeChatId]);
+
+  const send = useCallback(
+    async (draft: ComposerDraft, mode: "steer" | "followUp" = "steer") => {
+      if (!draft.text.trim() && !draft.images.length && !draft.files.length) return;
+      pin();
+      try {
+        const command = parseSlashCommand(draft.text);
+        if (command) {
+          if (draft.images.length || draft.files.length)
+            throw new Error("Slash commands cannot include attachments.");
+          const result = await controller.executeSlashCommand(command.name, command.args);
+          if (result.copyText) await navigator.clipboard.writeText(result.copyText);
+          if (result.action === "models") setConfigView("models");
+          if (result.action === "settings") setSettingsOpen(true);
+          if (result.action === "pi-settings") setPiSettingsOpen(true);
+          if (result.action === "sessions") setChatsOpen(true);
+          if (result.action === "tree" || result.action === "fork") setTreeMode(result.action);
+          if (result.action === "tasks") setTasksOpen(true);
+          if (result.panel) setCommandPanel(result.panel);
+          if (result.message) showToast(result.message);
+          return;
+        }
+        if (editing) {
+          // Replace the edited prompt: branch just before it, then send the new draft there.
+          await controller.navigateTree(editing.entryId);
+          setEditing(undefined);
+        }
+        await controller.send(promptTextFromDraft(draft), mode, draft.images);
+      } catch (error) {
+        composerRef.current?.restore(draft);
+        showToast(error instanceof Error ? error.message : String(error));
+        throw error;
+      }
+    },
+    [controller, pin, editing],
+  );
+
+  useEffect(
+    () =>
+      inbox?.receive(({ draft, submit }) => {
+        // Queue behind a running turn instead of steering it; send() already toasts failures.
+        if (submit) void send(draft, "followUp").catch(() => undefined);
+        else composerRef.current?.insert(draft);
+      }),
+    [inbox, send],
+  );
+
+  const stop = useCallback(async () => {
+    const restored = await controller.abort();
+    if (!restored.length) return;
+    const text = restored
+      .map((item) => item.text)
+      .filter(Boolean)
+      .join("\n");
+    composerRef.current?.restore(
+      draftFromParts(
+        text,
+        restored.flatMap((item, index) =>
+          item.images.map((image) => ({
+            ...image,
+            id: `${index}-${image.mimeType}-${image.data.length}`,
+            name: "image",
+          })),
+        ),
+      ),
+    );
+  }, [controller]);
+
+  const revert = useCallback(
+    async (entryId: string) => {
+      const summary = state.edits[entryId];
+      if (!summary) return;
+      const files = summary.files.filter((file) => !file.skipped);
+      try {
+        const list = files.map((file) =>
+          file.created ? `${file.path} (new, will be deleted)` : file.path,
+        );
+        const confirmed = await acode.confirm(
+          "Undo changes",
+          `Restore ${files.length} file${files.length === 1 ? "" : "s"} to how they were before this turn?\n\n${list.join("\n")}`,
+        );
+        if (!confirmed) return;
+        let result = await controller.revertRun(entryId);
+        if (result.conflicts.length) {
+          const overwrite = await acode.confirm(
+            "Edited since",
+            `You or the agent changed these after this turn:\n\n${result.conflicts.join("\n")}\n\nUndo anyway and lose those later changes?`,
+          );
+          if (!overwrite) return;
+          result = await controller.revertRun(entryId, true);
+        }
+        const skipped = result.skipped.length
+          ? ` ${result.skipped.length} too large to restore.`
+          : "";
+        showToast(
+          `Undid changes to ${result.reverted.length} file${result.reverted.length === 1 ? "" : "s"}.${skipped}`,
+        );
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : String(error));
+      }
+    },
+    [controller, state.edits],
+  );
+
+  // Versions of edited or retried prompts, from the session tree, for the ‹ 1/2 › switcher.
+  const [versions, setVersions] = useState<Map<string, PromptVersions>>(new Map());
+  // On an empty branch of a chat that has history elsewhere: the newest entry to restore.
+  const [elsewhere, setElsewhere] = useState<string>();
+  const versionsKey = `${state.activeChatId}:${state.messages.length}:${state.messages.at(-1)?.timestamp ?? ""}`;
+  useEffect(() => {
+    if (running) return;
+    let live = true;
+    void controller
+      .getTreeItems()
+      .then((items) => {
+        if (!live) return;
+        setVersions(promptVersions(items));
+        setElsewhere(newestOffBranch(items));
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [controller, versionsKey, running]);
+
+  /** Load a prompt into the composer, with its mentions, files, and images, for editing. */
+  const startEdit = useCallback(
+    async (turn: ChatTurn) => {
+      try {
+        const prompt = await controller.promptAt(String(turn.entryId));
+        if (!prompt) return;
+        const composer = composerRef.current;
+        const saved = editing?.saved ?? composer?.getDraft() ?? { text: "", images: [], files: [] };
+        composer?.restore(
+          draftFromParts(
+            prompt.text,
+            prompt.images.map((image, index) => ({
+              ...image,
+              id: `edit-${index}-${image.mimeType}-${image.data.length}`,
+              name: "image",
+            })),
+          ),
+        );
+        composer?.focus();
+        setEditing({ turnId: turn.id, entryId: String(turn.entryId), saved });
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : String(error));
+      }
+    },
+    [controller, editing],
+  );
+
+  const cancelEdit = useCallback(() => {
+    if (editing) composerRef.current?.restore(editing.saved);
+    setEditing(undefined);
+  }, [editing]);
+
+  /**
+   * Message actions, after Pi's `/tree` and `/fork`: retrying branches before a prompt and
+   * sends it again; forking starts a new chat. Every earlier version stays reachable through the
+   * switcher and `/tree`. Editing goes through the composer (`startEdit`).
+   */
+  const branchAction = useCallback(
+    async (action: "fork" | "retry" | "fork-after", turn: ChatTurn, next?: ChatTurn) => {
+      try {
+        const id = String(turn.entryId);
+        if (action === "retry") {
+          const text = await controller.navigateTree(id);
+          if (text) await controller.send(text);
+        } else if (action === "fork") {
+          const text = await controller.forkConversation(id);
+          if (text) composerRef.current?.setText(text);
+          showToast("Forked into a new chat");
+        } else {
+          // Everything through this answer: the history before the next prompt, or all of it.
+          await controller.forkConversation(
+            next?.entryId === undefined ? undefined : String(next.entryId),
+          );
+          showToast("Forked into a new chat");
+        }
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : String(error));
+      }
+    },
+    [controller],
+  );
+
+  /**
+   * Show another version of a prompt: the newest point of its branch. The switcher moves at
+   * once, keyed by the version's prompt, so the row does not lose it while the branch loads.
+   */
+  const switchVersion = useCallback(
+    async (current: PromptVersions, index: number) => {
+      const target = current.targets[index];
+      const prompt = current.ids[index];
+      if (target === undefined || prompt === undefined) return;
+      setVersions((map) => new Map(map).set(prompt, { ...current, index }));
+      try {
+        // A version that never got an answer ends at its prompt, which comes back for editing.
+        const text = await controller.navigateTree(target);
+        if (text) composerRef.current?.setText(text);
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : String(error));
+      }
+    },
+    [controller],
+  );
+
+  const restoreBranch = useCallback(
+    async (target: string) => {
+      try {
+        await controller.navigateTree(target);
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : String(error));
+      }
+    },
+    [controller],
+  );
+
+  const resume = useCallback(async () => {
+    setResuming(true);
+    try {
+      await controller.resume();
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : String(error));
+    } finally {
+      setResuming(false);
+    }
+  }, [controller]);
+
+  return (
+    <div class="agent-shell" ref={shellRef}>
+      <header class="agent-header">
+        <button class="chat-trigger" type="button" onClick={() => setChatsOpen(true)}>
+          <span>
+            {state.chats.find((chat) => chat.id === state.activeChatId)?.title ?? "New chat"}
+          </span>
+          {state.chats.some((chat) => chat.running && chat.id !== state.activeChatId) && (
+            <i class="bg-run" />
+          )}
+        </button>
+        <button
+          class="icon-button"
+          type="button"
+          onClick={() =>
+            void controller
+              .newConversation()
+              .catch((error) => showToast(error instanceof Error ? error.message : String(error)))
+          }
+          aria-label="New chat"
+        >
+          <Plus size={18} strokeWidth={2} />
+        </button>
+        <button
+          class="icon-button"
+          type="button"
+          onClick={() => setSettingsOpen(true)}
+          aria-label="Provider access"
+        >
+          <Ellipsis size={18} strokeWidth={2} />
+        </button>
+      </header>
+
+      <main class="conversation" ref={scrollRef}>
+        {turns.length === 0 ? (
+          <>
+            {elsewhere && !running && (
+              <div class="branch-restore" role="status">
+                <span>Your earlier messages are on another branch.</span>
+                <button type="button" onClick={() => void restoreBranch(elsewhere)}>
+                  Restore
+                </button>
+              </div>
+            )}
+            <EmptyState
+              hasWorkspace={Boolean(state.workspace)}
+              onPrompt={(value) => composerRef.current?.setText(value)}
+            />
+          </>
+        ) : (
+          <div class="thread">
+            {turns.map((turn, turnIndex) => (
+              <section class="turn" key={turn.id}>
+                {(turn.userParts?.length || turn.user) && (
+                  <div
+                    class={`message from-user${editing?.turnId === turn.id ? " being-edited" : ""}`}
+                  >
+                    <UserMessage
+                      parts={turn.userParts}
+                      text={turn.user}
+                      onOpenFile={(path) =>
+                        void controller
+                          .openWorkspaceFile(path)
+                          .catch((error) =>
+                            showToast(error instanceof Error ? error.message : String(error)),
+                          )
+                      }
+                      onPreviewImage={(image) => {
+                        void previewImageInAcode({ ...image, name: image.name || "image" }).catch(
+                          (error) => {
+                            showToast(error instanceof Error ? error.message : String(error));
+                          },
+                        );
+                      }}
+                      onPreviewAttachment={setPreview}
+                    />
+                    <MessageMeta
+                      align="end"
+                      timestamp={turn.startedAt}
+                      copyText={turn.user}
+                      copyLabel="Copy message"
+                      actions={
+                        turn.entryId !== undefined && (
+                          <>
+                            <MessageAction
+                              label="Edit"
+                              disabled={running}
+                              onClick={() => void startEdit(turn)}
+                            >
+                              <Pencil size={14} strokeWidth={2} />
+                            </MessageAction>
+                            <MessageAction
+                              label="Fork into a new chat"
+                              disabled={running}
+                              onClick={() => void branchAction("fork", turn)}
+                            >
+                              <GitFork size={14} strokeWidth={2} />
+                            </MessageAction>
+                            {turn.entryId !== undefined && versions.has(String(turn.entryId)) && (
+                              <VersionSwitcher
+                                versions={versions.get(String(turn.entryId))!}
+                                disabled={running}
+                                onSwitch={(index) =>
+                                  void switchVersion(versions.get(String(turn.entryId))!, index)
+                                }
+                              />
+                            )}
+                          </>
+                        )
+                      }
+                    />
+                  </div>
+                )}
+                {turn.notice && (
+                  <CompactNotice text={turn.notice.text} workspace={state.workspace} />
+                )}
+                <WorkLog
+                  turn={turn}
+                  workspace={state.workspace}
+                  onStopTool={(callId) =>
+                    void controller
+                      .stopTool(callId)
+                      .catch((error: unknown) =>
+                        showToast(error instanceof Error ? error.message : String(error)),
+                      )
+                  }
+                />
+                {turn.answer && (
+                  <div class="message from-assistant">
+                    <article class={`bubble assistant${turn.streaming ? " streaming" : ""}`}>
+                      <Markdown text={turn.answer} workspace={state.workspace} />
+                    </article>
+                    {!turn.streaming && (
+                      <MessageMeta
+                        timestamp={turn.endedAt}
+                        detail={answerDuration(turn)}
+                        copyText={turn.answer}
+                        copyLabel="Copy response"
+                        actions={
+                          turn.entryId !== undefined && (
+                            <>
+                              {retryable(turn) && (
+                                <MessageAction
+                                  label="Retry"
+                                  disabled={running}
+                                  onClick={() => void branchAction("retry", turn)}
+                                >
+                                  <RotateCcw size={14} strokeWidth={2} />
+                                </MessageAction>
+                              )}
+                              <MessageAction
+                                label="Fork from here into a new chat"
+                                disabled={running}
+                                onClick={() =>
+                                  void branchAction("fork-after", turn, turns[turnIndex + 1])
+                                }
+                              >
+                                <GitFork size={14} strokeWidth={2} />
+                              </MessageAction>
+                            </>
+                          )
+                        }
+                      />
+                    )}
+                  </div>
+                )}
+                {turn.error && <ErrorNotice message={turn.error} />}
+                {!turn.streaming &&
+                  turn.entryId !== undefined &&
+                  state.edits[String(turn.entryId)] && (
+                    <ChangedFiles
+                      summary={state.edits[String(turn.entryId)]!}
+                      disabled={running}
+                      workspace={state.workspace}
+                      onUndo={() => void revert(String(turn.entryId))}
+                    />
+                  )}
+                {turn.stopped && !turn.work.length && <div class="turn-stopped">Stopped</div>}
+                {turn.streaming && (
+                  <WorkingIndicator startedAt={turn.startedAt} label={workingLabel} />
+                )}
+              </section>
+            ))}
+            {state.compacting && <div class="compact-status">Compacting earlier turns…</div>}
+            {running &&
+              !state.compacting &&
+              !turns.some((turn) => turn.streaming) &&
+              !turns.at(-1)?.answer && <WorkingIndicator label={workingLabel} />}
+          </div>
+        )}
+        {state.error && !turns.some((turn) => turn.error === state.error) && (
+          <ErrorNotice message={state.error} />
+        )}
+        {state.recovery && (
+          <ErrorNotice
+            title={
+              state.recovery.operation === "compaction"
+                ? "Compaction interrupted"
+                : "Run interrupted"
+            }
+            message={state.recovery.message}
+            action={{
+              label: resuming ? "Resuming…" : "Resume",
+              disabled: resuming || running,
+              onClick: () => void resume(),
+            }}
+            secondaryAction={{
+              label: "Discard",
+              disabled: resuming || running,
+              onClick: () => void stop(),
+            }}
+          />
+        )}
+        <JumpLatest visible={showLatest} onJump={jumpToLatest} />
+      </main>
+
+      <div class="agent-dock">
+        <div class="agent-dock-panels">
+          {connected === false && (
+            <div class="provider-setup">
+              <AgentIcon size={22} />
+              <div>
+                <b>Connect to {providerName}</b>
+                <span>
+                  {provider?.subscriptionLabel ? "Sign in" : "Add an API key"} to start chatting.
+                </span>
+              </div>
+              <button type="button" onClick={() => setSettingsOpen(true)}>
+                Configure
+              </button>
+            </div>
+          )}
+          {state.questionnaire && (
+            <AskCard
+              prompt={state.questionnaire}
+              onSubmit={(answers) => controller.answerQuestionnaire(answers)}
+              onSkip={() => controller.skipQuestionnaire()}
+            />
+          )}
+          {state.approval && !state.questionnaire && (
+            <ApprovalPanel
+              approval={state.approval}
+              onApprove={(decision) => controller.approve(decision)}
+            />
+          )}
+          {state.tasks.length > 0 && !state.questionnaire && dismissedTray !== trayKey && (
+            <TaskTray
+              tasks={state.tasks}
+              running={running}
+              onOpen={() => setTasksOpen(true)}
+              onDismiss={() => setDismissedTray(trayKey)}
+            />
+          )}
+        </div>
+
+        <Composer
+          ref={composerRef}
+          controller={controller}
+          running={running}
+          editing={editing ? { onCancel: cancelEdit } : undefined}
+          disabled={!state.workspace || Boolean(state.recovery)}
+          disabledReason={
+            state.workspace && state.recovery
+              ? "Resume or discard the interrupted run first"
+              : undefined
+          }
+          permissionMode={state.settings.permissionMode}
+          effort={state.settings.thinkingLevel}
+          effortLevels={thinkingLevelsFor(state.model)}
+          modelName={state.model?.name ?? "Model"}
+          acceptsImages={modelAcceptsImages(state.model)}
+          commands={state.commands}
+          autocompleteMaxVisible={state.settings.autocompleteMaxVisible}
+          onOpenConfig={() => setConfigView("main")}
+          usage={state.usage}
+          contextTokens={state.contextTokens}
+          contextWindow={state.model?.contextWindow}
+          queued={state.queued}
+          onFocusComposer={captureThread}
+          onSubmit={send}
+          onStop={() => void stop()}
+          onToast={showToast}
+          onPreviewAttachment={setPreview}
+        />
+      </div>
+
+      {chatsOpen && (
+        <ChatSheet
+          controller={controller}
+          state={state}
+          onClose={() => setChatsOpen(false)}
+          onError={showToast}
+        />
+      )}
+      {tasksOpen && (
+        <TaskSheet
+          controller={controller}
+          tasks={state.tasks}
+          onClose={() => setTasksOpen(false)}
+          onToast={showToast}
+        />
+      )}
+      {settingsOpen && (
+        <SettingsSheet
+          controller={controller}
+          state={state}
+          onClose={() => setSettingsOpen(false)}
+          onOpenPiSettings={() => {
+            setSettingsOpen(false);
+            setPiSettingsOpen(true);
+          }}
+          onToast={showToast}
+        />
+      )}
+      {piSettingsOpen && (
+        <PiSettingsSheet
+          controller={controller}
+          state={state}
+          onClose={() => setPiSettingsOpen(false)}
+          onCredentials={() => {
+            setPiSettingsOpen(false);
+            setSettingsOpen(true);
+          }}
+          onPanel={setCommandPanel}
+          onToast={showToast}
+        />
+      )}
+      {configView && (
+        <ConfigSheet
+          controller={controller}
+          state={state}
+          initialView={configView}
+          onClose={() => setConfigView(null)}
+          onOpenPiSettings={() => {
+            setConfigView(null);
+            setPiSettingsOpen(true);
+          }}
+        />
+      )}
+      {commandPanel && (
+        <CommandResultSheet
+          panel={commandPanel}
+          onClose={() => setCommandPanel(null)}
+          onToast={showToast}
+        />
+      )}
+      {treeMode && (
+        <TreeSheet
+          controller={controller}
+          mode={treeMode}
+          onClose={() => setTreeMode(null)}
+          onError={showToast}
+          onRestorePrompt={(text) => composerRef.current?.setText(text)}
+        />
+      )}
+      {preview && <AttachmentPreviewSheet file={preview} onClose={() => setPreview(null)} />}
+    </div>
+  );
+}
+
+function ChatSheet({
+  controller,
+  state,
+  onClose,
+  onError,
+}: {
+  controller: AgentController;
+  state: PublicAgentState;
+  onClose: () => void;
+  onError: (message: string) => void;
+}) {
+  const workspaces = controller.workspaces;
+  const [confirmId, setConfirmId] = useState<string | null>(null);
+  const [filter, setFilter] = useState<string>(state.workspace?.id ?? "all");
+  const showFilter = workspaces.length > 0;
+  useEffect(() => {
+    if (filter !== "all" && !workspaces.some((workspace) => workspace.id === filter))
+      setFilter("all");
+  }, [filter, workspaces]);
+  const chats = useMemo(
+    () =>
+      filter === "all" ? state.chats : state.chats.filter((chat) => chat.workspaceId === filter),
+    [state.chats, filter],
+  );
+  const groups = useMemo(() => groupChatsByRecency(chats), [chats]);
+  const fail = (error: unknown) => onError(error instanceof Error ? error.message : String(error));
+  const chooseFilter = (next: string) => {
+    setConfirmId(null);
+    setFilter(next);
+  };
+  const startNew = (close: () => void) => {
+    const create = () => controller.newConversation().then(close).catch(fail);
+    if (filter !== "all" && filter !== state.workspace?.id) {
+      void controller.selectWorkspace(filter).then(create).catch(fail);
+      return;
+    }
+    void create();
+  };
+  return (
+    <Sheet class="chats" onClose={onClose}>
+      {(close) => (
+        <>
+          <header class="sheet-header chats-header">
+            <h2>Sessions{chats.length > 0 && <small>{chats.length}</small>}</h2>
+            <div class="sheet-header-actions">
+              <button type="button" onClick={() => startNew(close)} aria-label="New session">
+                <Plus size={16} strokeWidth={2} />
+              </button>
+            </div>
+          </header>
+          <div class="chats-body">
+            {showFilter && (
+              <ProjectFilter workspaces={workspaces} value={filter} onChange={chooseFilter} />
+            )}
+            {chats.length === 0 ? (
+              <div class="chat-empty">
+                <p>
+                  {!state.workspace
+                    ? "Open a folder to start a session."
+                    : filter === "all"
+                      ? "No sessions yet."
+                      : "No sessions in this folder yet."}
+                </p>
+                {state.workspace && (
+                  <button class="chat-empty-new" type="button" onClick={() => startNew(close)}>
+                    Start a session
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div class="chat-list">
+                {groups.map((group) => (
+                  <section class="chat-group" key={group.id}>
+                    <h3>{group.label}</h3>
+                    {group.chats.map((chat) => (
+                      <div
+                        class={`chat-row${chat.id === state.activeChatId ? " selected" : ""}${chat.running ? " running" : ""}`}
+                        key={chat.id}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmId(null);
+                            void controller.selectChat(chat.id).then(close).catch(fail);
+                          }}
+                        >
+                          <span class="chat-copy">
+                            <b>{chat.title}</b>
+                            <small class="chat-meta">
+                              {filter === "all" && (
+                                <>
+                                  <span class="chat-project">
+                                    {workspaceLabel(chat, workspaces)}
+                                  </span>
+                                  <span class="chat-sep">·</span>
+                                </>
+                              )}
+                              <span class="chat-time">
+                                {chat.running ? "Running" : formatChatTime(chat.updatedAt)}
+                              </span>
+                              {chat.id === state.activeChatId ? (
+                                <span class="chat-current">· current</span>
+                              ) : null}
+                            </small>
+                          </span>
+                          {chat.running && <i class="run-dot" aria-hidden="true" />}
+                        </button>
+                        {confirmId === chat.id ? (
+                          <button
+                            type="button"
+                            class="chat-delete confirm"
+                            onClick={() =>
+                              void controller
+                                .deleteChat(chat.id)
+                                .then(() => setConfirmId(null))
+                                .catch(fail)
+                            }
+                          >
+                            Delete
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            class="chat-delete"
+                            aria-label={`Delete ${chat.title}`}
+                            onClick={() => setConfirmId(chat.id)}
+                          >
+                            <Trash2 size={14} strokeWidth={2} />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </section>
+                ))}
+              </div>
+            )}
+          </div>
+        </>
+      )}
+    </Sheet>
+  );
+}
+
+function ProjectFilter({
+  workspaces,
+  value,
+  onChange,
+}: {
+  workspaces: WorkspaceInfo[];
+  value: string;
+  onChange: (id: string) => void;
+}) {
+  const label =
+    value === "all"
+      ? "All folders"
+      : (workspaces.find((workspace) => workspace.id === value)?.name ?? "Folder");
+  const native = typeof acode?.select !== "function";
+  const open = () => {
+    void pickAcodeSelect(
+      "Folder",
+      [
+        { value: "all", text: "All folders", icon: "folder-outline" },
+        ...workspaces.map((workspace) => ({
+          value: workspace.id,
+          text: workspace.name,
+          icon: "folder",
+        })),
+      ],
+      value,
+    ).then((picked) => {
+      if (picked) onChange(picked);
+    });
+  };
+  if (native) {
+    return (
+      <label class="project-select">
+        <Folder size={14} strokeWidth={2} aria-hidden="true" />
+        <select
+          value={value}
+          aria-label="Filter sessions by folder"
+          onChange={(event) => onChange(event.currentTarget.value)}
+        >
+          <option value="all">All folders</option>
+          {workspaces.map((workspace) => (
+            <option value={workspace.id} key={workspace.id}>
+              {workspace.name}
+            </option>
+          ))}
+        </select>
+        <ChevronDown size={14} strokeWidth={2} aria-hidden="true" />
+      </label>
+    );
+  }
+  return (
+    <button
+      type="button"
+      class="project-select"
+      title={label}
+      aria-haspopup="listbox"
+      aria-label="Filter sessions by folder"
+      onClick={open}
+    >
+      <Folder size={14} strokeWidth={2} aria-hidden="true" />
+      <span>{label}</span>
+      <ChevronDown size={14} strokeWidth={2} aria-hidden="true" />
+    </button>
+  );
+}
+
+function EmptyState({
+  hasWorkspace,
+  onPrompt,
+}: {
+  hasWorkspace: boolean;
+  onPrompt: (value: string) => void;
+}) {
+  const suggestions = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const buttons = suggestions.current?.querySelectorAll("button");
+    if (!buttons?.length) return;
+    buttons.forEach((button, index) => {
+      void fadeInUp(button, index * 0.05);
+    });
+  }, [hasWorkspace]);
+  return (
+    <section class="empty-state">
+      <h1>{hasWorkspace ? "What should we work on?" : "Open a folder first"}</h1>
+      <p>
+        {hasWorkspace
+          ? "The agent can read the workspace, search the web, search files, and propose edits."
+          : "Add a project folder in the Acode sidebar so the agent has a sandbox."}
+      </p>
+      {hasWorkspace && (
+        <div class="suggestions" ref={suggestions}>
+          <button
+            type="button"
+            onClick={() =>
+              onPrompt("Map this project and explain how the main pieces fit together.")
+            }
+          >
+            Map the project
+          </button>
+          <button
+            type="button"
+            onClick={() => onPrompt("Review the active file and fix the highest-impact issue.")}
+          >
+            Review the open file
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function SettingsSheet({
+  controller,
+  state,
+  onClose,
+  onOpenPiSettings,
+  onToast,
+}: {
+  controller: AgentController;
+  state: PublicAgentState;
+  onClose: () => void;
+  onOpenPiSettings: () => void;
+  onToast: (message: string) => void;
+}) {
+  const providers = providerDescriptors(state.settings.customEndpoints);
+  const [providerId, setProviderId] = useState<ProviderId>(
+    providers.some((item) => item.id === state.settings.providerId)
+      ? state.settings.providerId
+      : providers[0]!.id,
+  );
+  const [key, setKey] = useState("");
+  const [showKey, setShowKey] = useState(false);
+  const [authPromptValue, setAuthPromptValue] = useState("");
+  const connected = useProviderCredential(controller, providerId, state.settings.customEndpoints);
+  const [chatgptAccount, setChatgptAccount] = useState<ChatGPTRegistration>();
+  const [credentialAction, setCredentialAction] = useState<{
+    providerId: ProviderId;
+    kind: "disconnect" | "remove";
+  }>();
+  const credentialActionPending = useRef(false);
+  const changeCredential = async (kind: "disconnect" | "remove") => {
+    if (credentialActionPending.current) return;
+    credentialActionPending.current = true;
+    setCredentialAction({ providerId, kind });
+    try {
+      if (kind === "remove") await controller.forgetChatGPTAccount();
+      else await controller.removeCredential(providerId);
+      onToast(kind === "remove" ? "ChatGPT account removed" : `${provider.name} disconnected`);
+    } catch (error) {
+      onToast(error instanceof Error ? error.message : String(error));
+    } finally {
+      credentialActionPending.current = false;
+      setCredentialAction(undefined);
+    }
+  };
+  useEffect(() => {
+    if (providerId !== "chatgpt") return;
+    let revision = 0;
+    const refresh = () => {
+      const current = ++revision;
+      void controller.providers.chatgptAccount
+        .state()
+        .then(({ registration }) => {
+          if (current === revision) setChatgptAccount(registration);
+        })
+        .catch(() => {
+          if (current === revision) setChatgptAccount(undefined);
+        });
+    };
+    const unsubscribe = controller.credentials.changes.subscribe((id) => {
+      if (id === "chatgpt") refresh();
+    });
+    refresh();
+    return () => {
+      revision++;
+      unsubscribe();
+    };
+  }, [controller, providerId]);
+  const [endpointView, setEndpointView] = useState<{ endpoint?: CustomEndpoint } | null>(null);
+  useEffect(() => {
+    setKey("");
+    setShowKey(false);
+  }, [providerId, connected]);
+  const provider = providers.find((item) => item.id === providerId) ?? providers[0]!;
+  const selectedEndpoint = state.settings.customEndpoints.find(
+    (endpoint) => endpoint.id === providerId,
+  );
+  const authFlow = state.authFlow?.providerId === providerId ? state.authFlow : undefined;
+  const signingIn = authFlow?.status === "waiting" || authFlow?.status === "connecting";
+  const disconnecting =
+    credentialAction?.providerId === providerId && credentialAction.kind === "disconnect";
+  const removing =
+    credentialAction?.providerId === providerId && credentialAction.kind === "remove";
+  const canContinueSignIn =
+    authFlow?.status === "waiting" && authFlow.browserReturned && Boolean(authFlow.verificationUri);
+  const authPromptKey = `${providerId}:${authFlow?.prompt?.type ?? ""}:${authFlow?.prompt?.message ?? ""}`;
+  useEffect(() => setAuthPromptValue(""), [authPromptKey]);
+  useBackAction(
+    backActionId("settings-endpoint"),
+    () => setEndpointView(null),
+    Boolean(endpointView),
+  );
+  return (
+    <Sheet class="provider-access" onClose={onClose}>
+      {(close) =>
+        endpointView ? (
+          <>
+            <header class="sheet-header with-back">
+              <button
+                type="button"
+                class="sheet-back"
+                onClick={() => setEndpointView(null)}
+                aria-label="Back"
+              >
+                <ChevronLeft size={20} strokeWidth={2} />
+              </button>
+              <h2>{endpointView.endpoint ? "Edit endpoint" : "Local endpoint"}</h2>
+            </header>
+            <EndpointForm
+              controller={controller}
+              state={state}
+              endpoint={endpointView.endpoint}
+              onSaved={(saved) => {
+                setProviderId(saved.id);
+                setEndpointView(null);
+                onToast(`${saved.name} saved`);
+              }}
+              onRemoved={() => {
+                setEndpointView(null);
+                setProviderId(providers.find((item) => item.id !== providerId)?.id ?? "openrouter");
+                onToast("Endpoint removed");
+              }}
+            />
+          </>
+        ) : (
+          <>
+            <header class="sheet-header">
+              <h2>Provider access</h2>
+            </header>
+
+            <Combobox
+              label="Provider"
+              value={providerId}
+              options={[
+                ...providers.map((item) => ({ value: item.id, label: item.name })),
+                { value: "", label: "Add custom endpoint…" },
+              ]}
+              onChange={(next) => {
+                if (next) setProviderId(next);
+                else setEndpointView({});
+              }}
+            />
+
+            <div
+              class={`credential${providerId === "chatgpt" ? " chatgpt" : ""}${connected && !signingIn ? " connected" : ""}`}
+            >
+              {!signingIn && (
+                <p class={connected ? "ok" : ""} role="status">
+                  {connected === undefined
+                    ? "Checking connection…"
+                    : connected
+                      ? `${provider.name} is connected`
+                      : `Connect to ${provider.name}`}
+                </p>
+              )}
+              {providerId === "chatgpt" && !signingIn && (chatgptAccount || connected) && (
+                <div class="credential-details">
+                  {chatgptAccount && (
+                    <p>
+                      {chatgptAccount.identity?.email ??
+                        chatgptAccount.identity?.name ??
+                        "Saved ChatGPT account"}
+                    </p>
+                  )}
+                  {connected && <p class="ok">Using your ChatGPT plan</p>}
+                </div>
+              )}
+              {provider.apiKey &&
+                connected === false &&
+                !signingIn &&
+                (!provider.subscriptionLabel || showKey) && (
+                  <>
+                    <div class="key-input">
+                      <input
+                        type="password"
+                        aria-label={`${provider.name} API key`}
+                        autoComplete="off"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellcheck={false}
+                        value={key}
+                        placeholder={provider.keyPlaceholder}
+                        onInput={(event) => setKey(event.currentTarget.value)}
+                      />
+                      <button
+                        type="button"
+                        disabled={!key.trim()}
+                        onClick={() =>
+                          void controller
+                            .saveApiKey(providerId, key)
+                            .then(async () => {
+                              setKey("");
+                              await controller.selectProvider(providerId);
+                              onToast("Credential saved");
+                            })
+                            .catch((error) => onToast(String(error)))
+                        }
+                      >
+                        Save
+                      </button>
+                    </div>
+                    {provider.keyUrl && (
+                      <a
+                        href={provider.keyUrl}
+                        onClick={(event) => {
+                          event.preventDefault();
+                          void openCustomTab(provider.keyUrl!).catch((error) =>
+                            onToast(error instanceof Error ? error.message : String(error)),
+                          );
+                        }}
+                      >
+                        Get an API key
+                      </a>
+                    )}
+                  </>
+                )}
+              {provider.subscriptionLabel && (connected === false || signingIn) && !showKey && (
+                <div class="subscription">
+                  <button
+                    type="button"
+                    aria-live="polite"
+                    disabled={Boolean(credentialAction) || (signingIn && !canContinueSignIn)}
+                    onClick={() => {
+                      if (canContinueSignIn) {
+                        void (async () => {
+                          if (authFlow.userCode) await copyText(authFlow.userCode);
+                          await controller.openSignIn();
+                        })().catch((error) => onToast(String(error)));
+                        return;
+                      }
+                      void controller
+                        .loginSubscription(providerId)
+                        .then(() => {
+                          if (
+                            controller.state.authFlow?.providerId === providerId &&
+                            controller.state.authFlow.status === "connected"
+                          )
+                            onToast(`${provider.name} connected`);
+                        })
+                        .catch((error) =>
+                          onToast(error instanceof Error ? error.message : String(error)),
+                        );
+                    }}
+                  >
+                    {authFlow?.status === "connecting"
+                      ? "Connecting…"
+                      : authFlow?.status === "waiting" && !canContinueSignIn
+                        ? "Authenticating…"
+                        : canContinueSignIn
+                          ? authFlow.userCode
+                            ? "Copy code & sign in"
+                            : "Continue sign-in"
+                          : provider.subscriptionLabel}
+                  </button>
+                  {!signingIn && providerId === "github-copilot" && (
+                    <button
+                      type="button"
+                      class="text-button"
+                      onClick={() => {
+                        void controller
+                          .loginSubscription(providerId, false, true)
+                          .catch((error) =>
+                            onToast(error instanceof Error ? error.message : String(error)),
+                          );
+                      }}
+                    >
+                      Other sign-in options
+                    </button>
+                  )}
+                  {authFlow && (
+                    <div class={`device ${authFlow.status}`}>
+                      {authFlow.userCode && <code>{authFlow.userCode}</code>}
+                      {(authFlow.prompt || authFlow.verificationUri || !signingIn) && (
+                        <p role="status">{authFlow.message}</p>
+                      )}
+                      {authFlow.prompt && (
+                        <SubscriptionPrompt
+                          prompt={authFlow.prompt}
+                          value={authPromptValue}
+                          onValue={setAuthPromptValue}
+                          onSubmit={(value) => controller.submitSubscriptionPrompt(value)}
+                        />
+                      )}
+                      {signingIn && !authFlow.signedIn && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const flow = controller.state.authFlow;
+                            if (
+                              flow?.providerId === providerId &&
+                              (flow.status === "waiting" || flow.status === "connecting") &&
+                              !flow.signedIn
+                            )
+                              controller.cancelSubscriptionLogin();
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+              {provider.apiKey &&
+                provider.subscriptionLabel &&
+                connected === false &&
+                !signingIn && (
+                  <button class="text-button" type="button" onClick={() => setShowKey(!showKey)}>
+                    {showKey ? "Use account sign-in" : "Use API key instead"}
+                  </button>
+                )}
+              {!signingIn && (connected || providerId === "chatgpt" || disconnecting) && (
+                <div class="credential-actions">
+                  {(connected || disconnecting) && (
+                    <button
+                      class="text-button"
+                      type="button"
+                      disabled={Boolean(credentialAction)}
+                      aria-busy={disconnecting}
+                      aria-live="polite"
+                      onClick={() => void changeCredential("disconnect")}
+                    >
+                      {disconnecting ? "Disconnecting…" : "Disconnect"}
+                    </button>
+                  )}
+                  {providerId === "chatgpt" && (
+                    <>
+                      {connected === false && chatgptAccount && !disconnecting && (
+                        <button
+                          type="button"
+                          class="text-button danger"
+                          disabled={Boolean(credentialAction)}
+                          aria-live="polite"
+                          onClick={() => void changeCredential("remove")}
+                        >
+                          {removing ? "Removing…" : "Remove account"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        class="text-button"
+                        onClick={() =>
+                          void openCustomTab(CHATGPT_USAGE_URL).catch((error) =>
+                            onToast(String(error)),
+                          )
+                        }
+                      >
+                        Manage usage
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+              {selectedEndpoint && (
+                <button
+                  class="text-button"
+                  type="button"
+                  onClick={() => setEndpointView({ endpoint: selectedEndpoint })}
+                >
+                  Edit endpoint
+                </button>
+              )}
+            </div>
+
+            <label class="toggle">
+              <span>Include current selection</span>
+              <input
+                type="checkbox"
+                checked={state.settings.includeSelection}
+                onChange={(event) =>
+                  controller.settings.update({ includeSelection: event.currentTarget.checked })
+                }
+              />
+            </label>
+            <button
+              class="config-nav"
+              type="button"
+              onClick={() => {
+                close();
+                onOpenPiSettings();
+              }}
+            >
+              <div>
+                <b>Pi settings</b>
+                <small>Compaction, skills, message delivery, and display</small>
+              </div>
+              <ChevronRight size={18} strokeWidth={2} aria-hidden="true" />
+            </button>
+          </>
+        )
+      }
+    </Sheet>
+  );
+}
+
+function SubscriptionPrompt({
+  prompt,
+  value,
+  onValue,
+  onSubmit,
+}: {
+  prompt: NonNullable<NonNullable<PublicAgentState["authFlow"]>["prompt"]>;
+  value: string;
+  onValue: (value: string) => void;
+  onSubmit: (value: string) => void;
+}) {
+  if (prompt.type === "select") {
+    return (
+      <div class="auth-options" role="group" aria-label={prompt.message}>
+        {prompt.options?.map((option) => (
+          <button type="button" key={option.id} onClick={() => onSubmit(option.id)}>
+            <span>{option.label}</span>
+            {option.description && <small>{option.description}</small>}
+          </button>
+        ))}
+      </div>
+    );
+  }
+  const required = prompt.type === "secret";
+  return (
+    <form
+      class="auth-prompt-input"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!required || value.trim()) onSubmit(value);
+      }}
+    >
+      <input
+        type={prompt.type === "secret" ? "password" : "text"}
+        value={value}
+        placeholder={prompt.placeholder}
+        aria-label={prompt.message}
+        autoComplete="off"
+        spellcheck={false}
+        autoCapitalize="none"
+        autoCorrect="off"
+        onInput={(event) => onValue(event.currentTarget.value)}
+      />
+      <button type="submit" disabled={required && !value.trim()}>
+        Continue
+      </button>
+    </form>
+  );
+}
+
+function PiSettingsSheet({
+  controller,
+  state,
+  onClose,
+  onCredentials,
+  onPanel,
+  onToast,
+}: {
+  controller: AgentController;
+  state: PublicAgentState;
+  onClose: () => void;
+  onCredentials: () => void;
+  onPanel: (panel: CommandPanelData) => void;
+  onToast: (message: string) => void;
+}) {
+  const settings = state.settings;
+  const update = (patch: Partial<typeof settings>) => controller.settings.update(patch);
+  const addSkills = () => {
+    void controller
+      .addGlobalSkillRoot()
+      .then((loaded) => {
+        if (!loaded) return;
+        onClose();
+        onPanel({
+          title: "Pi resources",
+          description: `${loaded.skills.length} skills · ${loaded.prompts.length} prompts`,
+          body: loaded.skills.length
+            ? loaded.skills.map((name) => `/skill:${name}`).join("\n")
+            : "No valid skills were found in that folder.",
+        });
+      })
+      .catch((error) => onToast(error instanceof Error ? error.message : String(error)));
+  };
+  return (
+    <Sheet class="pi-settings" onClose={onClose}>
+      {() => (
+        <>
+          <header class="sheet-header">
+            <div>
+              <h2>Pi settings</h2>
+              <small>Pi defaults are used unless changed here</small>
+            </div>
+          </header>
+          <div class="pi-settings-body">
+            <section class="settings-section">
+              <header>
+                <b>AI instructions</b>
+                <small>Additional instructions included in every conversation</small>
+              </header>
+              <textarea
+                class="pi-ai-instructions"
+                aria-label="AI instructions"
+                value={settings.aiInstructions}
+                maxLength={12_000}
+                rows={5}
+                onInput={(event) => update({ aiInstructions: event.currentTarget.value })}
+              />
+            </section>
+            <SettingsToggle
+              label="Auto-compact"
+              hint="Automatically compact context when it gets too large"
+              checked={settings.autoCompaction}
+              onChange={(value) => update({ autoCompaction: value })}
+            />
+            <SettingsToggle
+              label="Retry interrupted requests"
+              hint="Retry transient provider and network failures automatically"
+              checked={settings.retryEnabled}
+              onChange={(value) => update({ retryEnabled: value })}
+            />
+            <SettingsSelect
+              label="Retry attempts"
+              hint="Maximum attempts for a temporarily failed model request"
+              value={String(settings.retryMaxRetries)}
+              options={[1, 2, 3, 5, 10].map((value) => ({
+                value: String(value),
+                label: String(value),
+              }))}
+              onChange={(value) => update({ retryMaxRetries: Number(value) })}
+            />
+            <SettingsToggle
+              label="Auto-resize images"
+              hint="Resize large images for model compatibility"
+              checked={settings.imageAutoResize}
+              onChange={(value) => update({ imageAutoResize: value })}
+            />
+            <SettingsToggle
+              label="Codemode"
+              hint="Let the agent run scripts that call several tools in one step"
+              checked={settings.codemode}
+              onChange={(value) => update({ codemode: value })}
+            />
+            <SettingsToggle
+              label="Skill commands"
+              hint="Register discovered skills as /skill:name"
+              checked={settings.enableSkillCommands}
+              onChange={(value) => update({ enableSkillCommands: value })}
+            />
+            <SettingsSelect
+              label="Steering mode"
+              hint="How messages sent during a run are delivered"
+              value={settings.steeringMode}
+              options={[
+                { value: "one-at-a-time", label: "One at a time" },
+                { value: "all", label: "All" },
+              ]}
+              onChange={(value) => update({ steeringMode: value as typeof settings.steeringMode })}
+            />
+            <SettingsSelect
+              label="Follow-up mode"
+              hint="How queued follow-ups are delivered"
+              value={settings.followUpMode}
+              options={[
+                { value: "one-at-a-time", label: "One at a time" },
+                { value: "all", label: "All" },
+              ]}
+              onChange={(value) => update({ followUpMode: value as typeof settings.followUpMode })}
+            />
+            <SettingsToggle
+              label="Hide thinking"
+              hint="Hide thinking blocks in assistant responses"
+              checked={settings.hideThinkingBlock}
+              onChange={(value) => update({ hideThinkingBlock: value })}
+            />
+            <SettingsSelect
+              label="Autocomplete max items"
+              hint="Visible items in the @ and / picker"
+              value={String(settings.autocompleteMaxVisible)}
+              options={[7, 10, 15, 20].map((value) => ({
+                value: String(value),
+                label: String(value),
+              }))}
+              onChange={(value) => update({ autocompleteMaxVisible: Number(value) })}
+            />
+
+            <section class="settings-section">
+              <header>
+                <b>Skills</b>
+                <small>
+                  Project skills are detected automatically from .pi/skills and .agents/skills
+                </small>
+              </header>
+              {settings.globalSkillRoots.map((root) => (
+                <div class="skill-root" key={root}>
+                  <code>{root}</code>
+                  <button
+                    type="button"
+                    aria-label="Remove skills folder"
+                    onClick={() =>
+                      void controller
+                        .removeGlobalSkillRoot(root)
+                        .catch((error) => onToast(String(error)))
+                    }
+                  >
+                    <Trash2 size={14} strokeWidth={2} />
+                  </button>
+                </div>
+              ))}
+              <button class="settings-action" type="button" onClick={addSkills}>
+                <Folder size={15} strokeWidth={2} /> Add global skills folder
+              </button>
+            </section>
+            <button class="config-nav" type="button" onClick={onCredentials}>
+              <div>
+                <b>Provider credentials</b>
+                <small>Sign in or manage API keys</small>
+              </div>
+              <ChevronRight size={18} strokeWidth={2} />
+            </button>
+          </div>
+        </>
+      )}
+    </Sheet>
+  );
+}
+
+function SettingsToggle({
+  label,
+  hint,
+  checked,
+  onChange,
+}: {
+  label: string;
+  hint: string;
+  checked: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <label class="setting-row">
+      <span>
+        <b>{label}</b>
+        <small>{hint}</small>
+      </span>
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={(event) => onChange(event.currentTarget.checked)}
+      />
+    </label>
+  );
+}
+
+function SettingsSelect({
+  label,
+  hint,
+  value,
+  options,
+  onChange,
+}: {
+  label: string;
+  hint: string;
+  value: string;
+  options: Array<{ value: string; label: string }>;
+  onChange: (value: string) => void;
+}) {
+  const selected = options.find((option) => option.value === value)?.label ?? value;
+  const choose = () => {
+    void pickAcodeSelect(
+      label,
+      options.map((option) => ({ value: option.value, text: option.label })),
+      value,
+    ).then((next) => {
+      if (next !== undefined) onChange(next);
+    });
+  };
+  return (
+    <div class="setting-row">
+      <span>
+        <b>{label}</b>
+        <small>{hint}</small>
+      </span>
+      <button class="setting-choice" type="button" onClick={choose}>
+        <span>{selected}</span>
+        <ChevronDown size={14} strokeWidth={2} />
+      </button>
+    </div>
+  );
+}
+
+function AttachmentPreviewSheet({
+  file,
+  onClose,
+}: {
+  file: { name: string; content: string; encoding?: "text" | "base64" };
+  onClose: () => void;
+}) {
+  const body = file.encoding === "base64" ? "Binary attachment." : file.content;
+  return (
+    <Sheet class="command-result attachment-preview" onClose={onClose}>
+      {() => (
+        <>
+          <header class="sheet-header">
+            <div>
+              <h2>{file.name}</h2>
+              <small>Pasted content</small>
+            </div>
+            <div class="sheet-header-actions">
+              <CopyButton getText={() => body} label="Copy pasted content" />
+            </div>
+          </header>
+          <div class="command-result-body">
+            <pre>{body}</pre>
+          </div>
+        </>
+      )}
+    </Sheet>
+  );
+}
+
+function CommandResultSheet({
+  panel,
+  onClose,
+  onToast,
+}: {
+  panel: CommandPanelData;
+  onClose: () => void;
+  onToast: (message: string) => void;
+}) {
+  const copy = () => {
+    void navigator.clipboard
+      .writeText(panel.copyText ?? panel.body ?? "")
+      .then(() => onToast("Copied"));
+  };
+  return (
+    <Sheet class="command-result" onClose={onClose}>
+      {() => (
+        <>
+          <header class="sheet-header">
+            <div>
+              <h2>{panel.title}</h2>
+              {panel.description && <small>{panel.description}</small>}
+            </div>
+          </header>
+          <div class="command-result-body">
+            {panel.rows?.map((row) => (
+              <div class="result-row" key={row.label}>
+                <span>{row.label}</span>
+                <b>{row.value}</b>
+              </div>
+            ))}
+            {panel.body &&
+              (panel.markdown ? <Markdown text={panel.body} /> : <pre>{panel.body}</pre>)}
+            {(panel.copyText || panel.body) && (
+              <button class="settings-action" type="button" onClick={copy}>
+                Copy
+              </button>
+            )}
+          </div>
+        </>
+      )}
+    </Sheet>
+  );
+}
+
+function ConfigSheet({
+  controller,
+  state,
+  initialView,
+  onClose,
+  onOpenPiSettings,
+}: {
+  controller: AgentController;
+  state: PublicAgentState;
+  initialView: "main" | "models";
+  onClose: () => void;
+  onOpenPiSettings: () => void;
+}) {
+  const [view, setView] = useState<
+    "main" | "providers" | "models" | "endpoint" | "mcp" | "mcp-edit"
+  >(initialView);
+  const [editing, setEditing] = useState<CustomEndpoint | "new" | null>(null);
+  const [mcpEditing, setMcpEditing] = useState<McpServerConfig | "new" | null>(null);
+  const [error, setError] = useState("");
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const firstView = useRef(true);
+  const providers = providerDescriptors(state.settings.customEndpoints);
+  const provider = providers.find((item) => item.id === state.settings.providerId);
+  const effortLevels = thinkingLevelsFor(state.model);
+  const modelId = state.model?.id ?? state.settings.modelId;
+  const modelName = state.model?.name ?? "Choose model";
+  useEffect(() => {
+    if (view === "models") void controller.refreshModels();
+  }, [controller, state.settings.providerId, view]);
+  useLayoutEffect(() => {
+    const body = bodyRef.current;
+    if (!body) return;
+    if (firstView.current) {
+      firstView.current = false;
+      return;
+    }
+    void fadeInUp(body);
+  }, [view]);
+  const go = (next: typeof view) => setView(next);
+  const back = () => go(view === "endpoint" ? "providers" : view === "mcp-edit" ? "mcp" : "main");
+  useBackAction(backActionId("config-view"), back, view !== "main");
+  const openEndpoint = (value: CustomEndpoint | "new") => {
+    setError("");
+    setEditing(value);
+    go("endpoint");
+  };
+  const openMcp = (value: McpServerConfig | "new") => {
+    setMcpEditing(value);
+    go("mcp-edit");
+  };
+  return (
+    <Sheet class={`config${view === "main" ? "" : " picker"}`} onClose={onClose}>
+      {(close) => (
+        <>
+          <div ref={bodyRef} class="sheet-view">
+            {view === "providers" ? (
+              <>
+                <header class="sheet-header with-back">
+                  <button
+                    type="button"
+                    class="sheet-back"
+                    onClick={() => go("main")}
+                    aria-label="Back"
+                  >
+                    <ChevronLeft size={20} strokeWidth={2} />
+                  </button>
+                  <h2>Provider</h2>
+                </header>
+                <div class="picker-body">
+                  <ProviderPicker
+                    state={state}
+                    error={error}
+                    onPick={(providerId) => {
+                      setError("");
+                      void controller
+                        .selectProvider(providerId)
+                        .then(() => go("models"))
+                        .catch((caught) => {
+                          setError(caught instanceof Error ? caught.message : String(caught));
+                        });
+                    }}
+                    onAdd={() => openEndpoint("new")}
+                  />
+                </div>
+              </>
+            ) : view === "endpoint" ? (
+              <>
+                <header class="sheet-header with-back">
+                  <button type="button" class="sheet-back" onClick={back} aria-label="Back">
+                    <ChevronLeft size={20} strokeWidth={2} />
+                  </button>
+                  <h2>{editing && editing !== "new" ? "Edit endpoint" : "Local endpoint"}</h2>
+                </header>
+                <div class="picker-body">
+                  <EndpointForm
+                    controller={controller}
+                    state={state}
+                    endpoint={editing === "new" ? undefined : (editing ?? undefined)}
+                    onSaved={() => go("models")}
+                    onRemoved={() => go("providers")}
+                  />
+                </div>
+              </>
+            ) : view === "mcp-edit" ? (
+              <>
+                <header class="sheet-header with-back">
+                  <button
+                    type="button"
+                    class="sheet-back"
+                    onClick={() => go("mcp")}
+                    aria-label="Back"
+                  >
+                    <ChevronLeft size={20} strokeWidth={2} />
+                  </button>
+                  <h2>
+                    {mcpEditing && mcpEditing !== "new" ? "Edit MCP server" : "New MCP server"}
+                  </h2>
+                </header>
+                <div class="picker-body">
+                  <McpServerForm
+                    controller={controller}
+                    server={mcpEditing === "new" ? undefined : (mcpEditing ?? undefined)}
+                    onSaved={() => go("mcp")}
+                  />
+                </div>
+              </>
+            ) : view === "mcp" ? (
+              <>
+                <header class="sheet-header with-back">
+                  <button
+                    type="button"
+                    class="sheet-back"
+                    onClick={() => go("main")}
+                    aria-label="Back"
+                  >
+                    <ChevronLeft size={20} strokeWidth={2} />
+                  </button>
+                  <h2>MCP servers</h2>
+                </header>
+                <div class="picker-body">
+                  <McpServersPanel
+                    controller={controller}
+                    state={state}
+                    onAdd={() => openMcp("new")}
+                    onEdit={(server) => openMcp(server)}
+                  />
+                </div>
+              </>
+            ) : view === "models" ? (
+              <>
+                <header class="sheet-header with-back">
+                  <button
+                    type="button"
+                    class="sheet-back"
+                    onClick={() => go("main")}
+                    aria-label="Back"
+                  >
+                    <ChevronLeft size={20} strokeWidth={2} />
+                  </button>
+                  <h2>Model</h2>
+                </header>
+                <div class="picker-body">
+                  <ModelPicker controller={controller} state={state} onPicked={close} />
+                </div>
+              </>
+            ) : (
+              <>
+                <header class="sheet-header">
+                  <h2>Session</h2>
+                </header>
+                <div class="config-row">
+                  <div>
+                    <b>Permission</b>
+                    <small>
+                      {
+                        PERMISSION_MODES.find((mode) => mode.id === state.settings.permissionMode)
+                          ?.hint
+                      }
+                    </small>
+                  </div>
+                  <div class="config-pills">
+                    {PERMISSION_MODES.map((mode) => (
+                      <button
+                        type="button"
+                        class={state.settings.permissionMode === mode.id ? "selected mode" : ""}
+                        key={mode.id}
+                        onClick={() => controller.setPermissionMode(mode.id)}
+                      >
+                        {mode.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {effortLevels.length > 0 && (
+                  <div class="config-row">
+                    <div>
+                      <b>Effort</b>
+                      <small>Levels this model actually supports</small>
+                    </div>
+                    <div class="config-pills">
+                      {effortLevels.map((level) => (
+                        <button
+                          type="button"
+                          class={state.settings.thinkingLevel === level.id ? "selected effort" : ""}
+                          key={level.id}
+                          onClick={() => controller.setThinkingLevel(level.id)}
+                        >
+                          {level.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <button type="button" class="config-nav" onClick={() => go("providers")}>
+                  <div>
+                    <b>Provider</b>
+                    <small>{provider?.hint ?? "Choose a provider"}</small>
+                  </div>
+                  <span class="config-nav-value">
+                    {provider?.name ?? state.settings.providerId}
+                  </span>
+                  <ChevronRight size={18} strokeWidth={2} aria-hidden="true" />
+                </button>
+                <button type="button" class="config-nav" onClick={() => go("models")}>
+                  <div>
+                    <b>Model</b>
+                    {modelName !== modelId && <small>{modelId}</small>}
+                  </div>
+                  <span class="config-nav-value">{modelName}</span>
+                  <ChevronRight size={18} strokeWidth={2} aria-hidden="true" />
+                </button>
+                <button type="button" class="config-nav" onClick={() => go("mcp")}>
+                  <div>
+                    <b>MCP servers</b>
+                    <small>{mcpSummary(state)}</small>
+                  </div>
+                  <ChevronRight size={18} strokeWidth={2} aria-hidden="true" />
+                </button>
+                <button type="button" class="config-nav" onClick={onOpenPiSettings}>
+                  <div>
+                    <b>Pi settings</b>
+                    <small>Compaction, queues, skills, images, and transport</small>
+                  </div>
+                  <ChevronRight size={18} strokeWidth={2} aria-hidden="true" />
+                </button>
+              </>
+            )}
+          </div>
+        </>
+      )}
+    </Sheet>
+  );
+}
+
+function mcpSummary(state: PublicAgentState): string {
+  const total = state.settings.mcpServers.length;
+  if (!total) return "Add a Model Context Protocol server";
+  const ready = state.mcp.filter((server) => server.state === "ready");
+  const tools = ready.reduce((sum, server) => sum + server.toolCount, 0);
+  return `${ready.length} of ${total} connected · ${tools} tool${tools === 1 ? "" : "s"}`;
+}
+
+function mcpStatusLine(server: McpServerConfig, status?: McpServerStatus): string {
+  if (!server.enabled) return "Off";
+  if (!status || status.state === "connecting") return "Connecting…";
+  if (status.state === "error") return status.error ?? "Could not connect";
+  if (status.state === "ready")
+    return status.toolCount
+      ? `${status.toolCount} tool${status.toolCount === 1 ? "" : "s"} ready`
+      : "Connected, but it offers no tools";
+  return "Off";
+}
+
+function McpServersPanel({
+  controller,
+  state,
+  onAdd,
+  onEdit,
+}: {
+  controller: AgentController;
+  state: PublicAgentState;
+  onAdd: () => void;
+  onEdit: (server: McpServerConfig) => void;
+}) {
+  const servers = state.settings.mcpServers;
+  const statuses = new Map(state.mcp.map((status) => [status.id, status]));
+  return (
+    <>
+      <p class="custom-model-hint">
+        Model Context Protocol servers expose extra tools. The agent loads them with tool_search
+        when a task needs one.
+      </p>
+      {servers.map((server) => {
+        const status = statuses.get(server.id);
+        const failure = status?.state === "error";
+        return (
+          <div class="mcp-server" key={server.id}>
+            <label class="setting-row">
+              <span>
+                <b>{server.name}</b>
+                <small class={failure ? "mcp-server-error" : undefined}>
+                  {mcpStatusLine(server, status)}
+                </small>
+              </span>
+              <input
+                type="checkbox"
+                checked={server.enabled}
+                aria-label={`Enable ${server.name}`}
+                onChange={(event) =>
+                  controller.setMcpServerEnabled(server.id, event.currentTarget.checked)
+                }
+              />
+            </label>
+            <div class="mcp-server-foot">
+              <code>{server.url}</code>
+              <div class="mcp-server-actions">
+                {failure && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void controller
+                        .retryMcpServer(server.id)
+                        .catch((caught) => showToast(String(caught)))
+                    }
+                  >
+                    Retry
+                  </button>
+                )}
+                <button
+                  type="button"
+                  aria-label={`Edit ${server.name}`}
+                  onClick={() => onEdit(server)}
+                >
+                  <Pencil size={14} strokeWidth={2} />
+                </button>
+                <button
+                  type="button"
+                  aria-label={`Remove ${server.name}`}
+                  onClick={() => {
+                    controller.removeMcpServer(server.id);
+                    showToast("MCP server removed");
+                  }}
+                >
+                  <Trash2 size={14} strokeWidth={2} />
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })}
+      <button class="settings-action" type="button" onClick={onAdd}>
+        <Plus size={15} strokeWidth={2} /> Add MCP server
+      </button>
+    </>
+  );
+}
+
+/** A bearer token is pulled out of the headers so the form can ask for it directly. */
+function bearerToken(headers: Record<string, string>): string {
+  for (const [name, value] of Object.entries(headers)) {
+    if (name.toLowerCase() !== "authorization") continue;
+    const match = /^bearer\s+(.+)$/i.exec(value.trim());
+    if (match?.[1]) return match[1];
+  }
+  return "";
+}
+
+/** Every other header as JSON text; a non-Bearer Authorization stays in the box. */
+function headersText(headers: Record<string, string>): string {
+  const rest: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (name.toLowerCase() === "authorization" && /^bearer\s+/i.test(value.trim())) continue;
+    rest[name] = value;
+  }
+  return Object.keys(rest).length ? JSON.stringify(rest, null, 2) : "";
+}
+
+function McpServerForm({
+  controller,
+  server,
+  onSaved,
+}: {
+  controller: AgentController;
+  server?: McpServerConfig;
+  onSaved: () => void;
+}) {
+  const [name, setName] = useState(server?.name ?? "");
+  const [url, setUrl] = useState(server?.url ?? "");
+  const [token, setToken] = useState(server ? bearerToken(server.headers) : "");
+  const [headers, setHeaders] = useState(server ? headersText(server.headers) : "");
+  const [error, setError] = useState("");
+  const save = () => {
+    setError("");
+    try {
+      const parsed = headers.trim() ? parseMcpHeadersText(headers) : {};
+      const value = token.trim();
+      if (value) parsed.Authorization = /^bearer\s+/i.test(value) ? value : `Bearer ${value}`;
+      controller.saveMcpServer({
+        id: server?.id,
+        name,
+        url,
+        headers: parsed,
+        enabled: server?.enabled,
+      });
+      showToast(server ? "MCP server updated" : "MCP server added");
+      onSaved();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    }
+  };
+  return (
+    <form
+      class="endpoint-form"
+      onSubmit={(event) => {
+        event.preventDefault();
+        save();
+      }}
+    >
+      <label class="field-label">
+        Name
+        <input
+          value={name}
+          placeholder="Docs search"
+          autoCapitalize="words"
+          onInput={(event) => setName(event.currentTarget.value)}
+        />
+      </label>
+      <label class="field-label">
+        Server URL
+        <input
+          value={url}
+          placeholder="https://example.com/mcp"
+          inputMode="url"
+          autoCapitalize="none"
+          autoCorrect="off"
+          onInput={(event) => setUrl(event.currentTarget.value)}
+        />
+      </label>
+      <label class="field-label">
+        Bearer token (optional)
+        <input
+          type="password"
+          value={token}
+          placeholder={server ? "Bearer token" : "Paste the token; Bearer is added"}
+          autoCapitalize="none"
+          autoCorrect="off"
+          onInput={(event) => setToken(event.currentTarget.value)}
+        />
+      </label>
+      <p class="custom-model-hint">
+        The token is sent as an Authorization Bearer header. Servers that need other headers take
+        them as JSON below.
+      </p>
+      <label class="field-label">
+        Other headers (JSON, optional)
+        <textarea
+          value={headers}
+          placeholder={'{"X-Api-Key": "…"}'}
+          autoCapitalize="none"
+          autoCorrect="off"
+          onInput={(event) => setHeaders(event.currentTarget.value)}
+        />
+      </label>
+      {error && <p class="custom-model-error">{error}</p>}
+      <div class="endpoint-actions">
+        <button class="endpoint-save" type="submit" disabled={!name.trim() || !url.trim()}>
+          {server ? "Save server" : "Add server"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function ProviderPicker({
+  state,
+  error,
+  onPick,
+  onAdd,
+}: {
+  state: PublicAgentState;
+  error: string;
+  onPick: (providerId: ProviderId) => void;
+  onAdd: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const providers = providerDescriptors(state.settings.customEndpoints);
+  const filtered = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    return providers.filter(
+      (provider) =>
+        !needle ||
+        `${provider.name} ${provider.id} ${provider.hint}`.toLowerCase().includes(needle),
+    );
+  }, [providers, query]);
+  const showCustom = !query.trim() || "custom".includes(query.trim().toLowerCase());
+  return (
+    <>
+      <input
+        class="model-search"
+        autoFocus
+        type="search"
+        value={query}
+        placeholder={`Search ${providers.length} providers`}
+        onInput={(event) => setQuery(event.currentTarget.value)}
+      />
+      {error && <p class="custom-model-error">{error}</p>}
+      <div class="model-list">
+        {filtered.map((provider) => (
+          <div
+            class={`model-row${state.settings.providerId === provider.id ? " selected" : ""}`}
+            key={provider.id}
+          >
+            <button type="button" onClick={() => onPick(provider.id)}>
+              <span>
+                <b>{provider.name}</b>
+                <code>{provider.hint}</code>
+              </span>
+              <small>
+                {state.settings.providerId === provider.id ? (
+                  <Check size={16} strokeWidth={2.2} aria-hidden="true" />
+                ) : null}
+              </small>
+            </button>
+          </div>
+        ))}
+        {showCustom && (
+          <div class="model-row">
+            <button type="button" onClick={onAdd}>
+              <span>
+                <b>Custom</b>
+                <code>llama.cpp, vLLM, or any /v1 endpoint</code>
+              </span>
+            </button>
+          </div>
+        )}
+        {filtered.length === 0 && !showCustom && (
+          <p class="custom-model-hint">No providers match that search.</p>
+        )}
+      </div>
+    </>
+  );
+}
+
+function EndpointForm({
+  controller,
+  state,
+  endpoint,
+  onSaved,
+  onRemoved,
+}: {
+  controller: AgentController;
+  state: PublicAgentState;
+  endpoint?: CustomEndpoint;
+  onSaved: (endpoint: CustomEndpoint) => void;
+  onRemoved: () => void;
+}) {
+  const extraIds = endpoint ? (state.settings.customModels[endpoint.id] ?? []) : [];
+  const [name, setName] = useState(endpoint?.name ?? "");
+  const [baseUrl, setBaseUrl] = useState(endpoint?.baseUrl ?? "");
+  const [apiKey, setApiKey] = useState("");
+  const [models, setModels] = useState(
+    [...new Set([...(endpoint?.models ?? []), ...extraIds])].join("\n"),
+  );
+  const [busy, setBusy] = useState<"save" | "probe" | "remove" | "">("");
+  const [error, setError] = useState("");
+  const urlForHints = baseUrl.includes("://")
+    ? baseUrl
+    : baseUrl.trim()
+      ? `http://${baseUrl.trim()}`
+      : "";
+  const loopback = Boolean(urlForHints) && isLoopbackUrl(urlForHints);
+  const local = Boolean(urlForHints) && isLocalUrl(urlForHints);
+  const save = () => {
+    setBusy("save");
+    setError("");
+    void controller
+      .saveCustomEndpoint(
+        {
+          id: endpoint?.id,
+          name,
+          baseUrl,
+          models,
+          fetchModels: true,
+          localCompat: true,
+          vision: endpoint?.vision ?? false,
+          reasoning: endpoint?.reasoning ?? false,
+        },
+        apiKey,
+      )
+      .then(onSaved)
+      .catch((caught) => {
+        setError(caught instanceof Error ? caught.message : String(caught));
+      })
+      .finally(() => setBusy(""));
+  };
+  const probe = () => {
+    setBusy("probe");
+    setError("");
+    void probeOpenAIModels(baseUrl, apiKey)
+      .then((ids) => {
+        setModels((current) =>
+          [
+            ...new Set([
+              ...current
+                .split(/[\n,]+/)
+                .map((item) => item.trim())
+                .filter(Boolean),
+              ...ids,
+            ]),
+          ].join("\n"),
+        );
+      })
+      .catch((caught) => {
+        setError(caught instanceof Error ? caught.message : String(caught));
+      })
+      .finally(() => setBusy(""));
+  };
+  const remove = () => {
+    if (!endpoint) return;
+    setBusy("remove");
+    setError("");
+    void controller
+      .removeCustomEndpoint(endpoint.id)
+      .then(onRemoved)
+      .catch((caught) => {
+        setError(caught instanceof Error ? caught.message : String(caught));
+      })
+      .finally(() => setBusy(""));
+  };
+  return (
+    <form
+      class="endpoint-form"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!busy) save();
+      }}
+    >
+      <label class="field-label">
+        Name
+        <input
+          value={name}
+          placeholder="llama.cpp"
+          autoCapitalize="words"
+          onInput={(event) => setName(event.currentTarget.value)}
+        />
+      </label>
+      <label class="field-label">
+        Base URL
+        <input
+          value={baseUrl}
+          placeholder="http://192.168.1.10:8080/v1"
+          inputMode="url"
+          autoCapitalize="none"
+          autoCorrect="off"
+          onInput={(event) => setBaseUrl(event.currentTarget.value)}
+        />
+      </label>
+      <p class="custom-model-hint">
+        Point at the OpenAI-compatible `/v1` URL on your computer. Replace `192.168.1.10` with that
+        machine's LAN IP.
+      </p>
+      {loopback && (
+        <p class="endpoint-warn">
+          localhost on Android is this phone, not your computer. Use the computer's LAN IP instead.
+        </p>
+      )}
+      <label class="field-label">
+        API key {local ? "(optional)" : ""}
+        <input
+          type="password"
+          value={apiKey}
+          placeholder={
+            endpoint ? "Replacement key" : local ? "Leave blank for local servers" : "sk-…"
+          }
+          autoCapitalize="none"
+          autoCorrect="off"
+          onInput={(event) => setApiKey(event.currentTarget.value)}
+        />
+      </label>
+      <label class="field-label">
+        Model ids
+        <textarea
+          value={models}
+          placeholder={"qwen2.5-coder\nllama-3.1-8b"}
+          onInput={(event) => setModels(event.currentTarget.value)}
+        />
+      </label>
+      <button
+        class="text-button"
+        type="button"
+        disabled={Boolean(busy) || !baseUrl.trim()}
+        onClick={probe}
+      >
+        {busy === "probe" ? "Loading…" : "Load from /models"}
+      </button>
+      {error && <p class="custom-model-error">{error}</p>}
+      <div class="endpoint-actions">
+        <button
+          class="endpoint-save"
+          type="submit"
+          disabled={Boolean(busy) || !name.trim() || !baseUrl.trim()}
+        >
+          {busy === "save" ? "Saving…" : endpoint ? "Save endpoint" : "Add endpoint"}
+        </button>
+        {endpoint && (
+          <button class="endpoint-remove" type="button" disabled={Boolean(busy)} onClick={remove}>
+            {busy === "remove" ? "Removing…" : "Remove"}
+          </button>
+        )}
+      </div>
+    </form>
+  );
+}
+
+function ModelPicker({
+  controller,
+  state,
+  onPicked,
+}: {
+  controller: AgentController;
+  state: PublicAgentState;
+  onPicked: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [error, setError] = useState("");
+  const customIds = state.settings.customModels[state.settings.providerId] ?? [];
+  const endpoint = state.settings.customEndpoints.find(
+    (item) => item.id === state.settings.providerId,
+  );
+  const filtered = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    return state.models.filter(
+      (model) => !needle || `${model.name} ${model.id}`.toLowerCase().includes(needle),
+    );
+  }, [query, state.models]);
+  const addCustom = () => {
+    try {
+      controller.addCustomModel(query);
+      setQuery("");
+      setError("");
+      onPicked();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    }
+  };
+  return (
+    <>
+      <div class="custom-model">
+        <input
+          class="model-search"
+          type="search"
+          aria-label="Search models or enter a model id"
+          value={query}
+          placeholder={
+            state.settings.providerId === "openrouter"
+              ? "Search or paste anthropic/claude-sonnet-4.6"
+              : `Search ${state.models.length} models`
+          }
+          onInput={(event) => {
+            setQuery(event.currentTarget.value);
+            setError("");
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && filtered.length === 0) {
+              event.preventDefault();
+              addCustom();
+            }
+          }}
+        />
+        <button type="button" disabled={!query.trim()} onClick={addCustom}>
+          Use this id
+        </button>
+      </div>
+      <p class="custom-model-hint">
+        {endpoint
+          ? `Local OpenAI-compatible at ${endpoint.baseUrl}. Paste a model id or load GET /models.`
+          : "Choose a model, or enter its ID above."}
+      </p>
+      {endpoint && (
+        <button
+          class="text-button"
+          type="button"
+          onClick={() => {
+            void controller
+              .refreshCustomEndpointModels()
+              .then(() => {
+                setError("");
+                setQuery("");
+              })
+              .catch((caught) => {
+                setError(caught instanceof Error ? caught.message : String(caught));
+              });
+          }}
+        >
+          Load from /models
+        </button>
+      )}
+      {error && <p class="custom-model-error">{error}</p>}
+      <div class="model-list">
+        {filtered.map((model) => {
+          const custom = customIds.includes(model.id);
+          return (
+            <div
+              class={`model-row${state.model?.id === model.id ? " selected" : ""}`}
+              key={model.id}
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  controller.selectModel(model.id);
+                  onPicked();
+                }}
+              >
+                <span>
+                  <b>{model.name}</b>
+                  {model.name !== model.id && <code>{model.id}</code>}
+                </span>
+                <small>
+                  {state.model?.id === model.id ? (
+                    <Check size={16} strokeWidth={2.2} aria-hidden="true" />
+                  ) : custom ? (
+                    "custom"
+                  ) : (
+                    `${Math.round(model.contextWindow / 1000)}k`
+                  )}
+                </small>
+              </button>
+              {custom && (
+                <button
+                  type="button"
+                  class="model-remove"
+                  aria-label={`Remove ${model.id}`}
+                  onClick={() => controller.removeCustomModel(model.id)}
+                >
+                  <X size={14} strokeWidth={2} />
+                </button>
+              )}
+            </div>
+          );
+        })}
+        {filtered.length === 0 && query.trim() && (
+          <button class="use-query" type="button" onClick={addCustom}>
+            Use “{query.trim()}”
+          </button>
+        )}
+      </div>
+    </>
+  );
+}
+
+function CompactNotice({
+  text,
+  workspace,
+}: {
+  text: string;
+  workspace?: PublicAgentState["workspace"];
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div class="compact-banner">
+      <button
+        type="button"
+        class="compact-summary"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        {text.startsWith("Context reset") ? "Context reset" : "History compacted"}
+      </button>
+      <Collapse open={open}>
+        <Markdown text={text} workspace={workspace} />
+      </Collapse>
+    </div>
+  );
+}
+
+function JumpLatest({ visible, onJump }: { visible: boolean; onJump: () => void }) {
+  const ref = useRef<HTMLButtonElement>(null);
+  const first = useRef(true);
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    if (visible) {
+      element.style.pointerEvents = "auto";
+      element.tabIndex = 0;
+      element.setAttribute("aria-hidden", "false");
+    } else {
+      element.tabIndex = -1;
+      element.setAttribute("aria-hidden", "true");
+    }
+    void fadeSlide(element, visible, first.current).then(() => {
+      if (!visible && element.getAttribute("aria-hidden") === "true")
+        element.style.pointerEvents = "none";
+    });
+    first.current = false;
+  }, [visible]);
+  return (
+    <button
+      ref={ref}
+      type="button"
+      class="jump-latest"
+      onClick={onJump}
+      aria-hidden={!visible}
+      tabIndex={visible ? 0 : -1}
+      aria-label="Jump to latest"
+    >
+      <ArrowDownToLine size={18} strokeWidth={2} aria-hidden="true" />
+    </button>
+  );
+}
+
+function ApprovalPanel({
+  approval,
+  onApprove,
+}: {
+  approval: MutationRequest;
+  onApprove: (decision: MutationDecision) => void;
+}) {
+  const ref = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    void fadeInUp(element);
+  }, [approval.id]);
+  return (
+    <section ref={ref} class="approval" role="alertdialog" aria-label="Approve agent action">
+      <header>
+        <span>
+          {approval.toolName === "bash"
+            ? "Terminal"
+            : approval.toolName === "delete_path"
+              ? "Delete"
+              : "Edit"}
+        </span>
+        <strong>{approval.title}</strong>
+      </header>
+      <pre>{approval.preview}</pre>
+      <div class="approval-actions">
+        <button type="button" onClick={() => onApprove("deny")}>
+          Deny
+        </button>
+        <button type="button" onClick={() => onApprove("allow-session")}>
+          Allow this session
+        </button>
+        <button class="primary" type="button" onClick={() => onApprove("allow")}>
+          Allow once
+        </button>
+      </div>
+    </section>
+  );
+}
+
+/** The work log already says how long a turn with tool calls took. */
+/**
+ * Edit and retry resend the prompt's text, so prompts with images or attached files are left
+ * out; mentions and pasted text are part of the text.
+ */
+function retryable(turn: ChatTurn): boolean {
+  return (turn.userParts ?? []).every(
+    (part) =>
+      part.type === "text" ||
+      part.type === "file" ||
+      part.type === "paste" ||
+      (part.type === "attachment" && part.kind === "paste"),
+  );
+}
+
+function answerDuration(turn: ChatTurn): string | undefined {
+  if (turn.work.length) return undefined;
+  const duration = turnDurationMs(turn);
+  return duration !== undefined && duration >= 1_000 ? formatWorkDuration(duration) : undefined;
+}
+
+function workspaceLabel(chat: ChatSummary, workspaces: WorkspaceInfo[]): string {
+  return (
+    workspaces.find((workspace) => workspace.id === chat.workspaceId)?.name ||
+    chat.workspaceName ||
+    "Closed folder"
+  );
+}
+
+function formatChatTime(timestamp: number): string {
+  if (
+    !Number.isFinite(timestamp) ||
+    timestamp <= 0 ||
+    !Number.isFinite(new Date(timestamp).getTime())
+  )
+    return "";
+  const delta = Date.now() - timestamp;
+  if (delta < 45_000) return "Just now";
+  if (delta < 3_600_000) return `${Math.max(1, Math.round(delta / 60_000))}m ago`;
+  if (delta < 22 * 3_600_000) return `${Math.max(1, Math.round(delta / 3_600_000))}h ago`;
+  const now = new Date();
+  const date = new Date(timestamp);
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  if (timestamp >= startToday - 86_400_000) return "Yesterday";
+  if (now.getFullYear() === date.getFullYear()) {
+    return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  }
+  return date.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+}
+
+function groupChatsByRecency(
+  chats: ChatSummary[],
+): Array<{ id: string; label: string; chats: ChatSummary[] }> {
+  const now = new Date();
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const buckets = {
+    today: { id: "today", label: "Today", chats: [] as ChatSummary[] },
+    yesterday: { id: "yesterday", label: "Yesterday", chats: [] as ChatSummary[] },
+    week: { id: "week", label: "This week", chats: [] as ChatSummary[] },
+    older: { id: "older", label: "Earlier", chats: [] as ChatSummary[] },
+  };
+  for (const chat of chats) {
+    if (chat.updatedAt >= startToday) buckets.today.chats.push(chat);
+    else if (chat.updatedAt >= startToday - 86_400_000) buckets.yesterday.chats.push(chat);
+    else if (chat.updatedAt >= startToday - 6 * 86_400_000) buckets.week.chats.push(chat);
+    else buckets.older.chats.push(chat);
+  }
+  return Object.values(buckets).filter((group) => group.chats.length);
+}

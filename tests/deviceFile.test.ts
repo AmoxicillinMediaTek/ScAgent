@@ -9,7 +9,12 @@ vi.mock("../src/platform/promptImages", async (original) => ({
   })),
 }));
 import { imageContentFromBytes } from "../src/platform/promptImages";
-import { attachmentFromMediaFile, pickAcodeFile } from "../src/platform/deviceFile";
+import {
+  attachmentFromMediaFile,
+  MAX_INSTRUCTION_FILE_BYTES,
+  pickAcodeFile,
+  pickInstructionFile,
+} from "../src/platform/deviceFile";
 
 beforeEach(() => {
   vi.stubGlobal("Bridge", { platformId: "ios" });
@@ -68,3 +73,38 @@ test.each(["ios", "android"])(
     expect(browser).toHaveBeenCalledWith("file", "Choose a file to attach", true);
   },
 );
+
+function stubInstructionsPicker(name: string, bytes: Uint8Array) {
+  const browser = vi.fn(async () => ({ name, url: "content://files/1" }));
+  vi.stubGlobal("acode", {
+    require: () => browser,
+    fsOperation: () => ({ readFile: async () => bytes.buffer }),
+  });
+  return browser;
+}
+
+test("loads instructions from a markdown or text file", async () => {
+  const browser = stubInstructionsPicker("rules.md", new TextEncoder().encode("# Rules"));
+  expect(await pickInstructionFile()).toBe("# Rules");
+  expect(browser).toHaveBeenCalledWith("file", "Choose an instructions file", true);
+});
+
+test("rejects instructions files that are not text, too large, or binary", async () => {
+  stubInstructionsPicker("rules.pdf", new TextEncoder().encode("nope"));
+  await expect(pickInstructionFile()).rejects.toThrow(".txt or .md");
+
+  stubInstructionsPicker("rules.md", new Uint8Array(MAX_INSTRUCTION_FILE_BYTES + 1));
+  await expect(pickInstructionFile()).rejects.toThrow("1 MB");
+
+  stubInstructionsPicker("rules.txt", new Uint8Array([104, 105, 0, 1]));
+  await expect(pickInstructionFile()).rejects.toThrow("text file");
+});
+
+test("cancelling the instructions picker loads nothing", async () => {
+  vi.stubGlobal("acode", {
+    require: () => async () => {
+      throw new Error("cancelled");
+    },
+  });
+  expect(await pickInstructionFile()).toBeUndefined();
+});

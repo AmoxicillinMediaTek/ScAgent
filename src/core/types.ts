@@ -49,6 +49,10 @@ export type AgentSettings = {
   imageAutoResize: boolean;
   /** Offer the `codemode` tool: scripts that call other tools in a sandbox. */
   codemode: boolean;
+  /** Offer the `subagent` tool: delegate tasks to child conversations. */
+  subagentsEnabled: boolean;
+  /** Subagents allowed to run at the same time. */
+  maxSubagents: number;
   blockImages: boolean;
   globalSkillRoots: string[];
   maxHistoryMessages: number;

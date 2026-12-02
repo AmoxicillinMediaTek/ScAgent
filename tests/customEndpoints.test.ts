@@ -1,4 +1,8 @@
-import { InMemoryModelsStore, normalizeContext, type AssistantMessage } from "@earendil-works/pi-ai";
+import {
+  InMemoryModelsStore,
+  normalizeContext,
+  type AssistantMessage,
+} from "@earendil-works/pi-ai";
 import { stream as openAIStream } from "@earendil-works/pi-ai/api/openai-completions";
 import { expect, test } from "vitest";
 import { PortableCredentialStore } from "../src/platform/credentials.ts";

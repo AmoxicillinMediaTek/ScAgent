@@ -62,6 +62,7 @@ import { shareFileIconStyles } from "./hostIcons";
 import { WorkingIndicator, WorkLog } from "./WorkLog";
 import { openCustomTab } from "../platform/authTab";
 import { previewImageInAcode } from "../platform/deviceImage";
+import { pickInstructionFile } from "../platform/deviceFile";
 import { pickAcodeSelect } from "../platform/acodeSelect";
 import { modelAcceptsImages } from "../platform/promptImages";
 import { draftFromParts, promptTextFromDraft, type ComposerDraft } from "./composerDraft";
@@ -666,10 +667,6 @@ export function App({ controller, onActiveChatChange, inbox }: Props) {
               ? "Resume or discard the interrupted run first"
               : undefined
           }
-          permissionMode={state.settings.permissionMode}
-          effort={state.settings.thinkingLevel}
-          effortLevels={thinkingLevelsFor(state.model)}
-          modelName={state.model?.name ?? "Model"}
           acceptsImages={modelAcceptsImages(state.model)}
           commands={state.commands}
           autocompleteMaxVisible={state.settings.autocompleteMaxVisible}
@@ -1396,7 +1393,7 @@ function SettingsSheet({
               }}
             >
               <div>
-                <b>Pi settings</b>
+                <b>Settings</b>
                 <small>Compaction, skills, message delivery, and display</small>
               </div>
               <ChevronRight size={18} strokeWidth={2} aria-hidden="true" />
@@ -1475,6 +1472,25 @@ function PiSettingsSheet({
 }) {
   const settings = state.settings;
   const update = (patch: Partial<typeof settings>) => controller.settings.update(patch);
+  const [instructions, setInstructions] = useState(settings.aiInstructions);
+  const saveInstructions = () => {
+    update({ aiInstructions: instructions });
+    onToast("Instructions saved");
+  };
+  const uploadInstructions = () => {
+    void pickInstructionFile()
+      .then((text) => {
+        if (text === undefined) return;
+        const capped = text.slice(0, 12_000);
+        setInstructions(capped);
+        onToast(
+          text.length > capped.length
+            ? `Loaded the first ${capped.length.toLocaleString()} of ${text.length.toLocaleString()} characters (12,000 max). Press Save to apply.`
+            : "Instructions loaded. Press Save to apply.",
+        );
+      })
+      .catch((error) => onToast(error instanceof Error ? error.message : String(error)));
+  };
   const addSkills = () => {
     void controller
       .addGlobalSkillRoot()
@@ -1497,8 +1513,8 @@ function PiSettingsSheet({
         <>
           <header class="sheet-header">
             <div>
-              <h2>Pi settings</h2>
-              <small>Pi defaults are used unless changed here</small>
+              <h2>Settings</h2>
+              <small>Defaults are used unless changed here</small>
             </div>
           </header>
           <div class="pi-settings-body">
@@ -1507,13 +1523,36 @@ function PiSettingsSheet({
                 <b>AI instructions</b>
                 <small>Additional instructions included in every conversation</small>
               </header>
+              <div class="instruction-tools">
+                <button class="settings-action" type="button" onClick={uploadInstructions}>
+                  Upload file
+                </button>
+                <div class="instruction-tools-right">
+                  <button
+                    class="settings-action"
+                    type="button"
+                    disabled={!instructions}
+                    onClick={() => setInstructions("")}
+                  >
+                    Clear
+                  </button>
+                  <button
+                    class="settings-action"
+                    type="button"
+                    disabled={instructions === settings.aiInstructions}
+                    onClick={saveInstructions}
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
               <textarea
                 class="pi-ai-instructions"
                 aria-label="AI instructions"
-                value={settings.aiInstructions}
+                value={instructions}
                 maxLength={12_000}
                 rows={5}
-                onInput={(event) => update({ aiInstructions: event.currentTarget.value })}
+                onInput={(event) => setInstructions(event.currentTarget.value)}
               />
             </section>
             <SettingsToggle
@@ -1550,6 +1589,24 @@ function PiSettingsSheet({
               checked={settings.codemode}
               onChange={(value) => update({ codemode: value })}
             />
+            <SettingsToggle
+              label="Subagents"
+              hint="Let the agent delegate tasks to child agents"
+              checked={settings.subagentsEnabled}
+              onChange={(value) => update({ subagentsEnabled: value })}
+            />
+            {settings.subagentsEnabled && (
+              <SettingsSelect
+                label="Maximum agents"
+                hint="Subagents that may run at the same time"
+                value={String(settings.maxSubagents)}
+                options={[1, 2, 3, 4, 6, 8, 10].map((value) => ({
+                  value: String(value),
+                  label: String(value),
+                }))}
+                onChange={(value) => update({ maxSubagents: Number(value) })}
+              />
+            )}
             <SettingsToggle
               label="Skill commands"
               hint="Register discovered skills as /skill:name"
@@ -2012,7 +2069,7 @@ function ConfigSheet({
                 </button>
                 <button type="button" class="config-nav" onClick={onOpenPiSettings}>
                   <div>
-                    <b>Pi settings</b>
+                    <b>Settings</b>
                     <small>Compaction, queues, skills, images, and transport</small>
                   </div>
                   <ChevronRight size={18} strokeWidth={2} aria-hidden="true" />
@@ -2061,8 +2118,8 @@ function McpServersPanel({
   return (
     <>
       <p class="custom-model-hint">
-        Model Context Protocol servers expose extra tools. Remote servers use Streamable HTTP;
-        local ones run an npm package with npx in Acode Terminal. The agent loads their tools with
+        Model Context Protocol servers expose extra tools. Remote servers use Streamable HTTP; local
+        ones run an npm package with npx in Acode Terminal. The agent loads their tools with
         tool_search when a task needs one.
       </p>
       {servers.map((server) => {
@@ -2211,16 +2268,18 @@ function McpServerForm({
           onInput={(event) => setName(event.currentTarget.value)}
         />
       </label>
-      <label class="field-label">
-        Transport
-        <select
-          value={transport}
-          onChange={(event) => setTransport(event.currentTarget.value as McpTransport)}
-        >
-          <option value="remote">Remote · Streamable HTTP</option>
-          <option value="local">Local · npx over stdio</option>
-        </select>
-      </label>
+      {!server && (
+        <label class="field-label">
+          Transport
+          <select
+            value={transport}
+            onChange={(event) => setTransport(event.currentTarget.value as McpTransport)}
+          >
+            <option value="remote">Remote · Streamable HTTP</option>
+            <option value="local">Local · npx over stdio</option>
+          </select>
+        </label>
+      )}
       {local ? (
         <>
           <label class="field-label">

@@ -164,13 +164,14 @@ None of them overwrite an existing path. Open tabs follow moves and renames. A d
 
 `subagent` hands a self-contained task to a child agent with its own context and returns only its report. `explore` (default) can only read and search; `general` can also edit and run commands.
 
-- Several subagents in one turn run in parallel. Each appears in the work log with live progress and its own **Stop**.
+- Several subagents in one turn run in parallel, up to **Settings → Maximum agents**. Each appears in the work log with live progress and its own **Stop**.
+- **Settings → Subagents** turns delegation off; the `subagent` tool then disappears from the agent's tools.
 - Subagents can't start subagents, ask you questions or edit the task list. Their edits still need approval, labeled "Subagent".
 - Stopping the run stops them, and a resumed run picks them back up. After 30 model turns a subagent is told to wrap up.
 
 **Codemode**
 
-The `codemode` tool is on by default (**Pi settings → Codemode** turns it off). The agent writes one JavaScript script that calls other tools as `await tools.read({ path })`, so it can run several reads or searches at once, chain them, and filter large results before they reach the model. Only the script's output goes back into the context, which saves model turns and tokens.
+The `codemode` tool is on by default (**Settings → Codemode** turns it off). The agent writes one JavaScript script that calls other tools as `await tools.read({ path })`, so it can run several reads or searches at once, chain them, and filter large results before they reach the model. Only the script's output goes back into the context, which saves model turns and tokens.
 
 - Scripts run in a QuickJS sandbox in a Web Worker: no DOM, network, file system or timers, only the tools. A script that loops forever is stopped by its timeout or **Stop**, and memory is capped at 64 MB.
 - The work log shows each script as one card: the tools it called with their results and times, its output, and the script itself.
@@ -185,7 +186,7 @@ The `codemode` tool is on by default (**Pi settings → Codemode** turns it off)
 - `ask_user_question`: ask you to pick between options instead of guessing
 - `tool_search`: load a deferred tool (see below)
 - `read_mcp`: list the MCP servers that are connected and the tools each one offers
-- `edit_mcp`: rename an MCP server, switch its transport, change its URL, npm package or Bearer token, switch it on or off, or remove it
+- `edit_mcp`: rename an MCP server, change its URL, npm package or Bearer token, switch it on or off, or remove it
 
 **Deferred tools**
 
@@ -211,9 +212,9 @@ The agent can call tools from [Model Context Protocol](https://modelcontextproto
 
 A local server needs Node in Acode Terminal (`apk add nodejs npm`); the first connect also downloads the package. It speaks JSON-RPC 2.0 over stdin and stdout, stays running while it is on, and uses Acode's foreground service so it survives the app going to the background. Local servers only work where Acode Terminal does; there is no shell on SAF, FTP or SFTP folders.
 
-Each server shows its state: connecting, ready with its tool count, off, or the error it hit. The pencil reopens a server in its own page to rename it, change its transport and settings, or swap its headers; **Retry** fixes a connection after an edit, and the checkbox keeps a server configured but disconnected. Up to 20 servers.
+Each server shows its state: connecting, ready with its tool count, off, or the error it hit. The pencil reopens a server in its own page to rename it or change its settings; its transport stays as chosen when it was added. **Retry** fixes a connection after an edit, and the checkbox keeps a server configured but disconnected. Up to 20 servers.
 
-Server tools are exposed as `mcp_<server>_<tool>` and stay deferred: the system prompt names them and the agent loads one with `tool_search` when a task needs it, so a server with many tools costs nothing until then. `read_mcp` tells the agent which servers are connected, their transport, state, and the tools each one offers; `edit_mcp` lets it rename a server, switch its transport, change its URL, package, token or arguments, switch it off, or remove it. The server is asked for its tools when it connects; changing its settings reconnects it.
+Server tools are exposed as `mcp_<server>_<tool>` and stay deferred: the system prompt names them and the agent loads one with `tool_search` when a task needs it, so a server with many tools costs nothing until then. `read_mcp` tells the agent which servers are connected, their transport, state, and the tools each one offers; `edit_mcp` lets it rename a server, change its URL, package, token or arguments, switch it off, or remove it. The server is asked for its tools when it connects; changing its settings reconnects it.
 
 MCP tools run on the server's side: they are not confined to the open folder and the permission modes do not gate them, the same as web tools. A tool that changes files does so through the server, not through the editor, so Undo does not cover it.
 
@@ -258,7 +259,7 @@ Focus on bugs, missing tests, and API breakage. Do not rewrite style-only issues
 
 **Prompt templates** are markdown files in `.agents/prompts/` or `.pi/prompts/`. Each becomes a slash command.
 
-**Global skills** come from a folder added under **Pi settings → Add global skills folder**, plus `.agents/skills` and `.pi/agent/skills` in Acode's data storage. A project skill wins over a global one with the same name. `/reload` rescans; `/skill:name` runs a skill when skill commands are enabled.
+**Global skills** come from a folder added under **Settings → Add global skills folder**, plus `.agents/skills` and `.pi/agent/skills` in Acode's data storage. A project skill wins over a global one with the same name. `/reload` rescans; `/skill:name` runs a skill when skill commands are enabled.
 
 ## Slash commands
 
@@ -266,7 +267,7 @@ Focus on bugs, missing tests, and API breakage. Do not rewrite style-only issues
 | ------------------ | ----------------------------------------------- |
 | `/model`           | Choose the model for this session               |
 | `/scoped-models`   | Choose which models this agent offers           |
-| `/settings`        | Open Pi settings                                |
+| `/settings`        | Open settings                                   |
 | `/login` `/logout` | Manage provider credentials                     |
 | `/resume`          | List sessions                                   |
 | `/new`             | Start a new session                             |

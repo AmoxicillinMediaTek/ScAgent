@@ -529,29 +529,26 @@ test("the manager reports a local server by its npx command", async () => {
   await manager.dispose();
 });
 
-test("edit_mcp switches a server to local", async () => {
+test("edit_mcp keeps a server's transport when changing its local settings", async () => {
   const drafts: McpServerDraft[] = [];
   const tool = createEditMcpTool({
-    servers: () => [SERVER],
+    servers: () => [LOCAL],
     save: (draft) => {
       drafts.push(draft);
-      return { ...SERVER, transport: "local", package: "pkg" };
+      return { ...LOCAL, package: draft.package ?? LOCAL.package };
     },
     remove: () => {},
   });
   const result = await runTool(tool, {
-    id: "docs",
-    transport: "local",
+    id: "files",
     package: "@scope/server",
-    args: ["/public"],
-    env: { A: "1" },
+    args: ["/public", "/tmp"],
   });
-  expect(text(result)).toContain("Docs");
+  expect(text(result)).toContain("Files");
   expect(drafts[0]).toMatchObject({
     transport: "local",
     package: "@scope/server",
-    args: ["/public"],
-    env: { A: "1" },
-    url: "https://example.com/mcp",
+    args: ["/public", "/tmp"],
+    env: { API_KEY: "secret" },
   });
 });

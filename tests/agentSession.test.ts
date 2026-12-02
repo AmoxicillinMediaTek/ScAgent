@@ -468,6 +468,65 @@ test("a subagent runs in its own child conversation and reports back", async () 
   );
 });
 
+test("turning subagents off hides the tool until it is turned back on", async () => {
+  const env = environment();
+  env.settings.subagentsEnabled = false;
+  const { session } = await env.open(env.newMeta("chat-subagent-off"));
+  const offered: string[][] = [];
+  const step = (): FauxResponseStep => (context) => {
+    offered.push(getCurrentTools(context.messages).map((tool) => tool.name));
+    return fauxAssistantMessage("ok");
+  };
+
+  env.faux.setResponses([step()]);
+  await session.prompt("hello");
+  await settle(session, idle);
+  expect(offered[0]).not.toContain("subagent");
+
+  env.settings.subagentsEnabled = true;
+  session.applySettings();
+  env.faux.appendResponses([step()]);
+  await session.prompt("hello again");
+  await settle(session, (snapshot) => idle(snapshot) && snapshot.messages.length >= 4);
+  expect(offered[1]).toContain("subagent");
+});
+
+test("the maximum agents setting makes parallel subagents wait for a slot", async () => {
+  const env = environment();
+  env.settings.maxSubagents = 1;
+  const { session } = await env.open(env.newMeta("chat-subagent-limit"));
+  let active = 0;
+  let peak = 0;
+  const report =
+    (text: string): FauxResponseStep =>
+    async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      active -= 1;
+      return fauxAssistantMessage(text);
+    };
+  env.faux.setResponses([
+    fauxAssistantMessage(
+      [
+        fauxToolCall("subagent", { task: "First task." }),
+        fauxToolCall("subagent", { task: "Second task." }),
+      ],
+      { stopReason: "toolUse" },
+    ),
+    report("first report"),
+    report("second report"),
+    fauxAssistantMessage("Both reports are in."),
+  ]);
+
+  await session.prompt("delegate twice");
+  const done = await settle(session, (snapshot) => idle(snapshot) && snapshot.messages.length >= 5);
+  const results = done.messages.filter((message) => message.role === "toolResult");
+  expect(JSON.stringify(results)).toContain("first report");
+  expect(JSON.stringify(results)).toContain("second report");
+  expect(peak).toBe(1);
+});
+
 test("reverts the files a turn changed, and asks before overwriting later changes", async () => {
   const env = environment();
   env.settings.permissionMode = "full-access";

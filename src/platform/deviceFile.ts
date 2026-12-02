@@ -36,6 +36,29 @@ export async function pickAcodeFile(
   }
 }
 
+export const MAX_INSTRUCTION_FILE_BYTES = 1024 * 1024;
+
+/** Opens Acode's picker for a .txt/.md instructions file and returns its text. */
+export async function pickInstructionFile(): Promise<string | undefined> {
+  try {
+    const browser = acode.require("fileBrowser") as FileBrowser | undefined;
+    if (typeof browser !== "function") throw new Error("Acode's file picker is unavailable.");
+    const picked = await browser("file", "Choose an instructions file", true);
+    if (!picked?.url) return undefined;
+    const name = picked.name || fileName(picked.url) || "instructions.txt";
+    if (!/\.(txt|md|markdown)$/i.test(name)) throw new Error("Choose a .txt or .md file.");
+    const buffer = await acode.fsOperation(picked.url).readFile();
+    if (buffer.byteLength > MAX_INSTRUCTION_FILE_BYTES)
+      throw new Error("Choose a file no larger than 1 MB.");
+    const bytes = new Uint8Array(buffer);
+    if (bytes.some((byte) => byte === 0)) throw new Error("Choose a text file.");
+    return new TextDecoder("utf-8").decode(bytes);
+  } catch (error) {
+    if (isCancel(error)) return undefined;
+    throw error;
+  }
+}
+
 async function attachmentFromBytes(
   bytes: Uint8Array,
   name: string,

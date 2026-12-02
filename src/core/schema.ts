@@ -88,6 +88,8 @@ const settingsFields = {
   autocompleteMaxVisible: int(7, 20, 10),
   imageAutoResize: flag(true),
   codemode: flag(true),
+  subagentsEnabled: flag(true),
+  maxSubagents: int(1, 16, 4),
   blockImages: flag(false),
   globalSkillRoots: ((value) => (isTextList(value, 20, 1_024) ? value : [])) as Field<string[]>,
   maxHistoryMessages: int(20, 200, 80),

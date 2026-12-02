@@ -1,5 +1,4 @@
 import {
-  AtSign,
   ChevronRight,
   Clipboard,
   FolderOpen,
@@ -21,7 +20,6 @@ import {
   useState,
 } from "preact/hooks";
 import type { AgentController } from "../app/agentController";
-import { PERMISSION_MODES, type PermissionMode } from "../core/schema";
 import type { QueuedPrompt } from "../core/types";
 import {
   isIOSHost,
@@ -76,10 +74,6 @@ type Props = {
   disabled: boolean;
   /** Why the composer is disabled; shown as its placeholder. */
   disabledReason?: string;
-  permissionMode: PermissionMode;
-  effort: string;
-  effortLevels: Array<{ id: string; label: string }>;
-  modelName: string;
   acceptsImages: boolean | undefined;
   commands: SlashCommand[];
   autocompleteMaxVisible: number;
@@ -120,7 +114,6 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(prop
     ? Math.min(100, Math.round((props.contextTokens / props.contextWindow) * 100))
     : 0;
   const visionHint = imageCount > 0 && props.acceptsImages === false;
-  const effortLabel = props.effortLevels.find((level) => level.id === props.effort)?.label;
   const commandHits = filterSlashCommands(props.commands, commandQuery ?? "").slice(
     0,
     props.autocompleteMaxVisible,
@@ -405,17 +398,6 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(prop
     }
   };
 
-  const startMention = () => {
-    const root = editor.current;
-    if (!root || props.disabled) return;
-    root.focus();
-    insertText(root, "@");
-    const found = mentionInEditor(root);
-    setMention({ query: found?.query ?? "" });
-    sync();
-    resize();
-  };
-
   return (
     <>
       <footer class="composer">
@@ -626,34 +608,14 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(prop
               <Paperclip size={16} strokeWidth={2} aria-hidden="true" />
             </button>
             <button
-              class="composer-tool"
-              type="button"
-              disabled={props.disabled}
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={startMention}
-              aria-label="Mention a file"
-            >
-              <AtSign size={16} strokeWidth={2} aria-hidden="true" />
-            </button>
-            <button
               class="config-chip"
               type="button"
               onClick={props.onOpenConfig}
               aria-label="Session configuration"
             >
               <Settings size={16} strokeWidth={2} aria-hidden="true" />
-              <span class="mode">
-                {PERMISSION_MODES.find((mode) => mode.id === props.permissionMode)?.label ?? "Ask"}
-              </span>
-              {effortLabel && (
-                <>
-                  <span class="sep">·</span>
-                  <span class="effort">{effortLabel}</span>
-                </>
-              )}
-              <span class="sep">·</span>
-              <span class="model">{props.modelName}</span>
             </button>
+            <span class="composer-spacer" aria-hidden="true" />
             {props.contextWindow ? (
               <span
                 class={`context-meter${used >= 90 ? " danger" : used >= 70 ? " warn" : ""}`}

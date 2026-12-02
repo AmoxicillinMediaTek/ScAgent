@@ -86,17 +86,12 @@ export function createEditMcpTool(editor: McpServerEditor): ToolRegistration {
   return defineTool({
     name: EDIT_MCP_TOOL_NAME,
     description:
-      "Change or remove a configured MCP server: rename it, switch it between remote (Streamable " +
-      "HTTP) and local (npx over stdio in Acode Terminal), change its URL or npm package, set or " +
-      "clear its Bearer token, switch it on or off. Pass the server's id from read_mcp.",
+      "Change or remove a configured MCP server: rename it, change its URL or npm package, set " +
+      "or clear its Bearer token, switch it on or off. Its transport stays as it was created. " +
+      "Pass the server's id from read_mcp.",
     parameters: Type.Object({
       id: Type.String({ description: "Server id from read_mcp" }),
       name: Type.Optional(Type.String({ description: "New name" })),
-      transport: Type.Optional(
-        Type.Union([Type.Literal("remote"), Type.Literal("local")], {
-          description: "remote is Streamable HTTP; local runs the npm package with npx",
-        }),
-      ),
       url: Type.Optional(
         Type.String({ description: "New http(s) endpoint URL for a remote server" }),
       ),
@@ -144,7 +139,7 @@ export function createEditMcpTool(editor: McpServerEditor): ToolRegistration {
       const saved = editor.save({
         id: server.id,
         name: args.name ?? server.name,
-        transport: args.transport ?? server.transport,
+        transport: server.transport,
         url: args.url ?? server.url,
         headers:
           args.token === undefined ? server.headers : bearerHeaders(server.headers, args.token),

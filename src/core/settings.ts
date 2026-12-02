@@ -30,6 +30,8 @@ export const DEFAULT_SETTINGS: AgentSettings = {
   autocompleteMaxVisible: 10,
   imageAutoResize: true,
   codemode: true,
+  subagentsEnabled: true,
+  maxSubagents: 4,
   blockImages: false,
   globalSkillRoots: [],
   maxHistoryMessages: 80,

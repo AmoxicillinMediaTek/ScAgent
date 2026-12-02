@@ -182,6 +182,8 @@ export class AgentSession {
   #toolStarts = new Map<string, number>();
   /** Whether the installed tools include `codemode`, to reinstall when the setting changes. */
   #codemodeInstalled = false;
+  /** Whether the installed tools include `subagent`, to reinstall when the setting changes. */
+  #subagentsInstalled = true;
   /** Installed tools the model loads with `tool_search` instead of seeing on every request. */
   #deferredTools: string[] = [];
   #recovery?: RunRecovery;
@@ -370,7 +372,12 @@ export class AgentSession {
 
   applySettings(): void {
     // Harness settings are read live through getters; only the tool set and UI state change here.
-    if (this.#harness && this.#settings().codemode !== this.#codemodeInstalled)
+    const settings = this.#settings();
+    if (
+      this.#harness &&
+      (settings.codemode !== this.#codemodeInstalled ||
+        settings.subagentsEnabled !== this.#subagentsInstalled)
+    )
       this.#installExtensions();
     this.#publish();
   }
@@ -746,6 +753,7 @@ export class AgentSession {
   }
 
   #installExtensions(): void {
+    const settings = this.#settings();
     const pluginTools = this.#extensions.tools.map(withReadableErrors);
     const tools: ToolRegistration[] = [
       ...createWorkspaceTools(this.workspace, {
@@ -769,14 +777,22 @@ export class AgentSession {
     const declared = (list: ToolRegistration[]) =>
       this.#codemodeInstalled ? list.map(withScriptCall) : list;
     // A subagent picks from every tool its parent has, filtered by its profile.
-    tools.push(withReadableErrors(createSubagentTool(() => declared([...tools, ...pluginTools]))));
+    if (settings.subagentsEnabled)
+      tools.push(
+        withReadableErrors(
+          createSubagentTool(() => declared([...tools, ...pluginTools]), {
+            maxConcurrent: () => this.#settings().maxSubagents,
+          }),
+        ),
+      );
     // Seldom-used tools stay out of requests until `tool_search` loads them.
     const deferred = [...tools, ...pluginTools].filter(
       (tool) =>
         DEFERRED_BUILTIN_TOOLS.has(tool.name) || this.#extensions.deferredTools.has(tool.name),
     );
     this.#deferredTools = deferred.map((tool) => tool.name);
-    this.#codemodeInstalled = this.#settings().codemode;
+    this.#codemodeInstalled = settings.codemode;
+    this.#subagentsInstalled = settings.subagentsEnabled;
     if (this.#codemodeInstalled)
       tools.push(
         withReadableErrors(

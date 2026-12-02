@@ -87,14 +87,61 @@ export type SubagentDetails = {
   task: string;
 };
 
+export type SubagentLimits = {
+  /** Subagents allowed to run at once; further calls wait for a free slot. */
+  maxConcurrent?: () => number;
+};
+
 /**
  * Pi's subagent pattern: the call creates a child conversation it owns, runs the task there,
  * and returns the child's answer. Because the call owns the child, stopping the parent stops
  * the child, and the parent waits for it. The call is replay-safe: after a crash the rerun
  * finds the same child and the same submission, so the child continues instead of restarting.
- * Several calls in one turn run in parallel.
+ * Several calls in one turn run in parallel, up to the configured limit.
  */
-export function createSubagentTool(tools: () => readonly ToolRegistration[]): ToolRegistration {
+export function createSubagentTool(
+  tools: () => readonly ToolRegistration[],
+  limits: SubagentLimits = {},
+): ToolRegistration {
+  let running = 0;
+  const waiting: Array<{ resolve: () => void; signal?: AbortSignal; onAbort?: () => void }> = [];
+  const maxConcurrent = () =>
+    Math.max(1, Math.floor(limits.maxConcurrent?.() ?? Number.POSITIVE_INFINITY));
+  const acquire = (signal: AbortSignal | undefined): Promise<void> | undefined => {
+    if (running < maxConcurrent()) {
+      running += 1;
+      return undefined;
+    }
+    return new Promise<void>((resolve, reject) => {
+      const waiter: (typeof waiting)[number] = { resolve };
+      const abort = () => {
+        const index = waiting.indexOf(waiter);
+        if (index >= 0) waiting.splice(index, 1);
+        reject(
+          signal?.reason instanceof Error
+            ? signal.reason
+            : new Error("The subagent was cancelled while waiting."),
+        );
+      };
+      if (signal?.aborted) {
+        abort();
+        return;
+      }
+      waiter.signal = signal;
+      waiter.onAbort = abort;
+      signal?.addEventListener("abort", abort, { once: true });
+      waiting.push(waiter);
+    });
+  };
+  const release = () => {
+    const next = waiting.shift();
+    if (!next) {
+      running -= 1;
+      return;
+    }
+    if (next.signal && next.onAbort) next.signal.removeEventListener("abort", next.onAbort);
+    next.resolve();
+  };
   return defineTool({
     name: SUBAGENT_TOOL_NAME,
     description:
@@ -114,39 +161,45 @@ export function createSubagentTool(tools: () => readonly ToolRegistration[]): To
     executionMode: "parallel",
     replay: "safe",
     execute: async (args, api, callContext) => {
-      const agent: SubagentProfile = args.agent ?? "explore";
-      const profile: Profile = PROFILES[agent];
-      const child = await api.commit(async (tx) => {
-        // Ownership records the child, so a rerun of this call reuses it.
-        const existing = (await tx.scanConversations({ ownerTaskId: api.taskId }, 1)).items[0];
-        if (existing) return existing.id;
-        const created = await tx.createConversation({
-          ownership: { kind: "task", taskId: api.taskId },
-        });
-        // The child starts as a copy of this conversation's agent: model, thinking level, extensions.
-        await configure(tx, created.id, {
-          tools: tools().filter((tool) => profile.tools(tool.name)),
-          instructions: profile.instructions,
-        });
-        return created.id;
-      }, callContext);
-      const details: SubagentDetails = { conversationId: child, agent, task: args.task };
-      await api.details(details, callContext);
+      const slot = acquire(callContext.abortSignal);
+      if (slot) await slot;
+      try {
+        const agent: SubagentProfile = args.agent ?? "explore";
+        const profile: Profile = PROFILES[agent];
+        const child = await api.commit(async (tx) => {
+          // Ownership records the child, so a rerun of this call reuses it.
+          const existing = (await tx.scanConversations({ ownerTaskId: api.taskId }, 1)).items[0];
+          if (existing) return existing.id;
+          const created = await tx.createConversation({
+            ownership: { kind: "task", taskId: api.taskId },
+          });
+          // The child starts as a copy of this conversation's agent: model, thinking level, extensions.
+          await configure(tx, created.id, {
+            tools: tools().filter((tool) => profile.tools(tool.name)),
+            instructions: profile.instructions,
+          });
+          return created.id;
+        }, callContext);
+        const details: SubagentDetails = { conversationId: child, agent, task: args.task };
+        await api.details(details, callContext);
 
-      const handle = await api.conversation(child, callContext);
-      if (!handle) throw new Error("The subagent conversation is missing.");
-      const settled = await (
-        await handle.submit(
-          { type: "input", content: args.task, requestId: `subagent:${api.taskId}` },
-          callContext,
-        )
-      ).wait(callContext);
-      if (settled.status !== "done" || settled.type !== "input")
-        throw new Error(
-          `The subagent did not finish (${settled.status === "unanswered" ? settled.reason : settled.status}).`,
-        );
-      const text = await answerText(api, settled.answer, callContext);
-      return { output: [{ type: "text", text: capAnswer(text) }], details };
+        const handle = await api.conversation(child, callContext);
+        if (!handle) throw new Error("The subagent conversation is missing.");
+        const settled = await (
+          await handle.submit(
+            { type: "input", content: args.task, requestId: `subagent:${api.taskId}` },
+            callContext,
+          )
+        ).wait(callContext);
+        if (settled.status !== "done" || settled.type !== "input")
+          throw new Error(
+            `The subagent did not finish (${settled.status === "unanswered" ? settled.reason : settled.status}).`,
+          );
+        const text = await answerText(api, settled.answer, callContext);
+        return { output: [{ type: "text", text: capAnswer(text) }], details };
+      } finally {
+        release();
+      }
     },
   });
 }

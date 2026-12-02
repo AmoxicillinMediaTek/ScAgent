@@ -23,9 +23,7 @@ test("settings accept permission modes and migrate unknown junk", () => {
 test("AI instructions default to empty and are limited to 12,000 characters", () => {
   expect(parseSettings({}).aiInstructions).toBe("");
   expect(parseSettings({ aiInstructions: 42 }).aiInstructions).toBe("");
-  expect(parseSettings({ aiInstructions: "a".repeat(12_001) }).aiInstructions).toHaveLength(
-    12_000,
-  );
+  expect(parseSettings({ aiInstructions: "a".repeat(12_001) }).aiInstructions).toHaveLength(12_000);
 });
 
 test("compaction defaults come from Pi instead of a local copy", () => {
@@ -42,6 +40,20 @@ test("compaction defaults come from Pi instead of a local copy", () => {
   expect(parseSettings({}).mcpServers).toEqual([]);
   expect(DEFAULT_SETTINGS.mcpServers).toEqual([]);
   expect(parseSettings({ mcpServers: "docs" }).mcpServers).toEqual([]);
+});
+
+test("subagents default on with a concurrency limit", () => {
+  expect(DEFAULT_SETTINGS.subagentsEnabled).toBe(true);
+  expect(DEFAULT_SETTINGS.maxSubagents).toBe(4);
+  expect(parseSettings({}).subagentsEnabled).toBe(true);
+  expect(parseSettings({}).maxSubagents).toBe(4);
+  expect(parseSettings({ subagentsEnabled: false, maxSubagents: 1 })).toMatchObject({
+    subagentsEnabled: false,
+    maxSubagents: 1,
+  });
+  expect(parseSettings({ subagentsEnabled: "no" }).subagentsEnabled).toBe(true);
+  expect(parseSettings({ maxSubagents: 0 }).maxSubagents).toBe(4);
+  expect(parseSettings({ maxSubagents: 99 }).maxSubagents).toBe(4);
 });
 
 test("retired Acode selections fall back to OpenRouter without changing other settings", () => {

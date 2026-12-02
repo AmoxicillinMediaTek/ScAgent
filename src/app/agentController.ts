@@ -258,7 +258,7 @@ export class AgentController {
       this.settings.value.imageAutoResize,
     );
     if (this.settings.value.blockImages && attached.length)
-      throw new Error("Images are blocked in Pi settings.");
+      throw new Error("Images are blocked in Settings.");
     if (!prompt && !attached.length) return;
     const { providerId } = session.model;
     if (!(await this.providers.models.checkAuth(providerId)))

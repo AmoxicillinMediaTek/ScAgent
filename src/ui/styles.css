@@ -2846,6 +2846,9 @@
   max-width: 100%;
   min-height: 34px;
 }
+.composer-spacer {
+  flex: 1;
+}
 .composer-tool {
   display: grid;
   place-items: center;
@@ -3042,19 +3045,16 @@ span.file-glyph.file {
   font-weight: 500;
 }
 .config-chip {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  flex: 1;
-  height: 34px;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
   border: 0;
-  border-radius: 9px;
-  padding: 0 8px 0 4px;
+  border-radius: 8px;
+  padding: 0;
   background: transparent;
   color: var(--muted);
-  font-size: 12px;
-  font-weight: 550;
   cursor: pointer;
 }
 .config-chip svg {
@@ -3063,27 +3063,9 @@ span.file-glyph.file {
   flex: none;
   opacity: 0.75;
 }
-.config-chip .sep {
-  opacity: 0.45;
-  flex: none;
-}
-.config-chip .mode {
-  color: var(--accent);
-  flex: none;
-}
-.config-chip .effort {
-  color: #818cf8;
-  flex: none;
-}
-.config-chip .model {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: #d4a017;
-}
 .config-chip:hover {
   background: color-mix(in srgb, var(--fg) 6%, transparent);
+  color: var(--fg);
 }
 .sheet-handle {
   position: sticky;
@@ -3842,6 +3824,16 @@ span.file-glyph.file {
   font-size: 12px;
   line-height: 1.5;
 }
+.instruction-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.instruction-tools-right {
+  display: flex;
+  gap: 8px;
+}
 .skill-root {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 32px;
@@ -3881,6 +3873,9 @@ span.file-glyph.file {
   color: var(--fg);
   font-size: 12px;
   font-weight: 600;
+}
+.settings-action:disabled {
+  opacity: 0.4;
 }
 .command-result-body {
   display: grid;

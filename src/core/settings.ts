@@ -61,6 +61,8 @@ export class SettingsStore {
       mcpServers: this.#value.mcpServers.map((server) => ({
         ...server,
         headers: { ...server.headers },
+        args: [...server.args],
+        env: { ...server.env },
       })),
       globalSkillRoots: [...this.#value.globalSkillRoots],
     };

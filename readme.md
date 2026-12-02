@@ -141,7 +141,7 @@ If the file is open in Acode, `edit` and `write` change the editor buffer and le
 
 **Shell** (Acode Terminal folders only)
 
-`bash` streams output, supports timeout and cancel, and starts in the project folder. It isn't available on SAF, local storage, FTP or SFTP folders because the Terminal can't reach those paths.
+`bash` streams output, supports timeout, cancel and background mode, and starts in the project folder. It isn't available on SAF, local storage, FTP or SFTP folders because the Terminal can't reach those paths.
 
 **File operations** (folders without `bash`)
 
@@ -185,7 +185,7 @@ The `codemode` tool is on by default (**Pi settings → Codemode** turns it off)
 - `ask_user_question`: ask you to pick between options instead of guessing
 - `tool_search`: load a deferred tool (see below)
 - `read_mcp`: list the MCP servers that are connected and the tools each one offers
-- `edit_mcp`: rename an MCP server, change its URL or Bearer token, switch it on or off, or remove it
+- `edit_mcp`: rename an MCP server, switch its transport, change its URL, npm package or Bearer token, switch it on or off, or remove it
 
 **Deferred tools**
 
@@ -195,16 +195,25 @@ Tools the agent seldom needs are not sent with every request: the file operation
 
 ## MCP servers
 
-The agent can call tools from [Model Context Protocol](https://modelcontextprotocol.io) servers. Open the composer chip → **MCP servers**, then **Add MCP server** with:
+The agent can call tools from [Model Context Protocol](https://modelcontextprotocol.io) servers. Open the composer chip → **MCP servers** → **Add MCP server**, then pick a **Transport**:
 
-- **Name** — what the agent and the tool names call it.
-- **Server URL** — the MCP endpoint, often `https://example.com/mcp`. Streamable HTTP is used; stdio servers need a process, which Acode does not give plugins.
+**Remote · Streamable HTTP** — a URL and headers:
+
+- **Server URL** — the MCP endpoint, often `https://example.com/mcp`.
 - **Bearer token (optional)** — sent as `Authorization: Bearer …`; no header typing needed.
 - **Other headers (JSON, optional)** — anything else the server asks for, for example `{"X-Api-Key": "…"}`.
 
-Each server shows its state: connecting, ready with its tool count, off, or the error it hit. The pencil reopens a server in its own page to rename it, change its URL or token, or swap its headers; **Retry** fixes a connection after an edit, and the checkbox keeps a server configured but disconnected. Up to 20 servers.
+**Local · npx over stdio** — a process inside Acode Terminal's Alpine sandbox:
 
-Server tools are exposed as `mcp_<server>_<tool>` and stay deferred: the system prompt names them and the agent loads one with `tool_search` when a task needs it, so a server with many tools costs nothing until then. `read_mcp` tells the agent which servers are connected, their state, and the tools each one offers; `edit_mcp` lets it rename a server, change its URL or token, switch it off, or remove it. The server is asked for its tools when it connects; changing its settings reconnects it.
+- **npm package** — installed and run with `npx -y`, for example `@modelcontextprotocol/server-filesystem`.
+- **Arguments (one per line, optional)** — for example `/public`, its working folder.
+- **Environment (JSON, optional)** — variables for the process, for example `{"API_KEY": "…"}`.
+
+A local server needs Node in Acode Terminal (`apk add nodejs npm`); the first connect also downloads the package. It speaks JSON-RPC 2.0 over stdin and stdout, stays running while it is on, and uses Acode's foreground service so it survives the app going to the background. Local servers only work where Acode Terminal does; there is no shell on SAF, FTP or SFTP folders.
+
+Each server shows its state: connecting, ready with its tool count, off, or the error it hit. The pencil reopens a server in its own page to rename it, change its transport and settings, or swap its headers; **Retry** fixes a connection after an edit, and the checkbox keeps a server configured but disconnected. Up to 20 servers.
+
+Server tools are exposed as `mcp_<server>_<tool>` and stay deferred: the system prompt names them and the agent loads one with `tool_search` when a task needs it, so a server with many tools costs nothing until then. `read_mcp` tells the agent which servers are connected, their transport, state, and the tools each one offers; `edit_mcp` lets it rename a server, switch its transport, change its URL, package, token or arguments, switch it off, or remove it. The server is asked for its tools when it connects; changing its settings reconnects it.
 
 MCP tools run on the server's side: they are not confined to the open folder and the permission modes do not gate them, the same as web tools. A tool that changes files does so through the server, not through the editor, so Undo does not cover it.
 

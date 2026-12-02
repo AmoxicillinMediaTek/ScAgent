@@ -9,7 +9,7 @@ import {
   type ShellExecResult,
 } from "@earendil-works/pi-durable/env";
 
-type TerminalExecutor = {
+export type TerminalExecutor = {
   start(
     command: string,
     onData: (type: string, data: string) => void,
@@ -28,13 +28,23 @@ type ExecutorUseState = {
 
 const executorUse = new WeakMap<TerminalExecutor, ExecutorUseState>();
 
+export type TerminalShell = Shell & {
+  root: string;
+  /** Start a command and return once it is running; it is not stopped when the call ends. */
+  background(
+    command: string | readonly string[],
+    options: ShellExecOptions | undefined,
+    context: Context,
+  ): Promise<Result<{ id: string }, ExecutionError>>;
+};
+
 /**
  * Pi's `Shell` over Acode Terminal's Alpine executor, so Pi's own `bash` tool runs
  * commands for the workspace. Only workspaces backed by Acode Terminal's filesystem get
  * one: SAF, local-storage, FTP, and SFTP roots return undefined because Alpine cannot
  * address those files by their Acode paths.
  */
-export function createTerminalShell(rootUri: string): (Shell & { root: string }) | undefined {
+export function createTerminalShell(rootUri: string): TerminalShell | undefined {
   const root = resolveTerminalWorkingDirectory(rootUri);
   const executor = terminalExecutor();
   if (!root || !executor) return undefined;
@@ -45,27 +55,38 @@ export function createTerminalShell(rootUri: string): (Shell & { root: string })
       options: ShellExecOptions | undefined,
       context: Context,
     ): Promise<Result<ShellExecResult, ExecutionError>> {
-      const script = typeof command === "string" ? command : command.map(shellQuote).join(" ");
-      if (!script.trim()) return err(new ExecutionError("spawn_error", "Command cannot be empty."));
-      if (script.includes("\0"))
-        return err(new ExecutionError("spawn_error", "Command contains a null byte."));
-      const cwd = terminalCwd(root, options?.cwd);
-      if (!cwd)
-        return err(new ExecutionError("spawn_error", "Working directory escapes the workspace."));
-      const exports = Object.entries(options?.env ?? {})
-        .filter(([key]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key))
-        .map(([key, value]) => `export ${key}=${shellQuote(value)}; `)
-        .join("");
-      const wrapped = `bash -lc ${shellQuote(`${exports}cd -- ${shellQuote(cwd)} && ${script}`)}`;
+      const wrapped = wrapTerminalCommand(root, command, options);
+      if (!wrapped.ok) return wrapped;
       try {
         const exitCode = await runTerminalCommand(
           executor,
-          wrapped,
+          wrapped.value,
           options?.timeout,
           context.abortSignal,
           (stream, text) => options?.onOutput?.(text, context, { stream }),
         );
         return ok({ exitCode });
+      } catch (error) {
+        if (error instanceof ExecutionError) return err(error);
+        return err(
+          new ExecutionError(
+            "spawn_error",
+            error instanceof Error ? error.message : String(error),
+            error instanceof Error ? error : undefined,
+          ),
+        );
+      }
+    },
+    async background(
+      command: string | readonly string[],
+      options: ShellExecOptions | undefined,
+      context: Context,
+    ): Promise<Result<{ id: string }, ExecutionError>> {
+      const wrapped = wrapTerminalCommand(root, command, options);
+      if (!wrapped.ok) return wrapped;
+      try {
+        const id = await startTerminalCommand(executor, wrapped.value, context.abortSignal);
+        return ok({ id });
       } catch (error) {
         if (error instanceof ExecutionError) return err(error);
         return err(
@@ -168,6 +189,53 @@ function terminalExecutor(): TerminalExecutor | undefined {
   return value && typeof value.start === "function" && typeof value.stop === "function"
     ? value
     : undefined;
+}
+
+function wrapTerminalCommand(
+  root: string,
+  command: string | readonly string[],
+  options: ShellExecOptions | undefined,
+): Result<string, ExecutionError> {
+  const script = typeof command === "string" ? command : command.map(shellQuote).join(" ");
+  if (!script.trim()) return err(new ExecutionError("spawn_error", "Command cannot be empty."));
+  if (script.includes("\0"))
+    return err(new ExecutionError("spawn_error", "Command contains a null byte."));
+  const cwd = terminalCwd(root, options?.cwd);
+  if (!cwd)
+    return err(new ExecutionError("spawn_error", "Working directory escapes the workspace."));
+  const exports = Object.entries(options?.env ?? {})
+    .filter(([key]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key))
+    .map(([key, value]) => `export ${key}=${shellQuote(value)}; `)
+    .join("");
+  return ok(`bash -lc ${shellQuote(`${exports}cd -- ${shellQuote(cwd)} && ${script}`)}`);
+}
+
+/** Start a process and leave it running; the executor use count drops when it exits. */
+async function startTerminalCommand(
+  executor: TerminalExecutor,
+  command: string,
+  signal: AbortSignal | undefined,
+): Promise<string> {
+  await beginAgentExecutorUse(executor);
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    void endAgentExecutorUse(executor);
+  };
+  try {
+    if (signal?.aborted) throw new ExecutionError("aborted", "Command aborted");
+    return await executor.start(
+      command,
+      (type) => {
+        if (type === "exit") release();
+      },
+      true,
+    );
+  } catch (error) {
+    release();
+    throw error;
+  }
 }
 
 async function runTerminalCommand(
@@ -287,7 +355,7 @@ function withExecutorLock<T>(
 }
 
 /** The agent starts Acode Terminal's service when idle and stops it again once its own commands end. */
-function beginAgentExecutorUse(executor: TerminalExecutor): Promise<void> {
+export function beginAgentExecutorUse(executor: TerminalExecutor): Promise<void> {
   return withExecutorLock(executor, async (state) => {
     if (state.count === 0) {
       const listed = await listExecutorProcesses(executor);
@@ -297,7 +365,7 @@ function beginAgentExecutorUse(executor: TerminalExecutor): Promise<void> {
   });
 }
 
-function endAgentExecutorUse(executor: TerminalExecutor): Promise<void> {
+export function endAgentExecutorUse(executor: TerminalExecutor): Promise<void> {
   return withExecutorLock(executor, async (state) => {
     state.count = Math.max(0, state.count - 1);
     if (state.count > 0 || !state.owns) return;
@@ -323,6 +391,6 @@ async function listExecutorProcesses(
   }
 }
 
-function shellQuote(value: string): string {
+export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'"'"'`)}'`;
 }

@@ -86,16 +86,37 @@ export function createEditMcpTool(editor: McpServerEditor): ToolRegistration {
   return defineTool({
     name: EDIT_MCP_TOOL_NAME,
     description:
-      "Change or remove a configured MCP server: rename it, point it at another URL, set or clear " +
-      "its Bearer token, switch it on or off. Pass the server's id from read_mcp.",
+      "Change or remove a configured MCP server: rename it, switch it between remote (Streamable " +
+      "HTTP) and local (npx over stdio in Acode Terminal), change its URL or npm package, set or " +
+      "clear its Bearer token, switch it on or off. Pass the server's id from read_mcp.",
     parameters: Type.Object({
       id: Type.String({ description: "Server id from read_mcp" }),
       name: Type.Optional(Type.String({ description: "New name" })),
-      url: Type.Optional(Type.String({ description: "New http(s) endpoint URL" })),
+      transport: Type.Optional(
+        Type.Union([Type.Literal("remote"), Type.Literal("local")], {
+          description: "remote is Streamable HTTP; local runs the npm package with npx",
+        }),
+      ),
+      url: Type.Optional(
+        Type.String({ description: "New http(s) endpoint URL for a remote server" }),
+      ),
       token: Type.Optional(
         Type.String({
           description:
             "Bearer token, sent as the Authorization header. An empty string removes that header.",
+        }),
+      ),
+      package: Type.Optional(
+        Type.String({ description: "npm package a local server runs, for example @scope/name" }),
+      ),
+      args: Type.Optional(
+        Type.Array(Type.String(), {
+          description: "Arguments after the package for a local server",
+        }),
+      ),
+      env: Type.Optional(
+        Type.Record(Type.String(), Type.String(), {
+          description: "Environment variables for a local server",
         }),
       ),
       enabled: Type.Optional(Type.Boolean({ description: "Connect the server or keep it off." })),
@@ -123,9 +144,13 @@ export function createEditMcpTool(editor: McpServerEditor): ToolRegistration {
       const saved = editor.save({
         id: server.id,
         name: args.name ?? server.name,
+        transport: args.transport ?? server.transport,
         url: args.url ?? server.url,
         headers:
           args.token === undefined ? server.headers : bearerHeaders(server.headers, args.token),
+        package: args.package ?? server.package,
+        args: args.args ?? server.args,
+        env: args.env ?? server.env,
         enabled: args.enabled ?? server.enabled,
       });
       return {
@@ -162,7 +187,7 @@ function describeServers(servers: readonly McpServerStatus[]): string {
         : server.state === "disabled"
           ? "off"
           : server.state;
-    lines.push(`- ${server.name} (${server.id}), ${state}`);
+    lines.push(`- ${server.name} (${server.id}), ${server.transport}, ${state}`);
     if (server.state === "ready") {
       if (server.tools.length) lines.push(`  ${server.tools.join(", ")}`);
       else lines.push("  It offers no tools.");

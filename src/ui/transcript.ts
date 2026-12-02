@@ -195,6 +195,13 @@ export function turnDurationMs(turn: ChatTurn, now = Date.now()): number | undef
   return duration > 0 && duration <= 24 * 60 * 60 * 1_000 ? duration : undefined;
 }
 
+export function bashCommandDetail(args: Record<string, unknown>, full = false): string | undefined {
+  const raw = firstString(args, ["command", "cmd"]);
+  const command = full ? raw : inlinePreview(raw);
+  if (!command) return undefined;
+  return args.background === true ? `${command} (background)` : command;
+}
+
 export function presentTool(
   name: string,
   args: Record<string, unknown> = {},
@@ -252,7 +259,7 @@ export function presentTool(
       return {
         kind: "terminal",
         label: "Ran command",
-        detail: inlinePreview(firstString(args, ["command", "cmd"])),
+        detail: bashCommandDetail(args),
       };
     case "thinking":
       return { kind: "think", label: "Reasoned", detail: undefined };

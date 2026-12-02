@@ -490,6 +490,12 @@ export function createWorkspaceTools(
         description: `Timeout in seconds (default ${DEFAULT_BASH_TIMEOUT_SECONDS}); raise it for builds, installs, and test runs`,
       }),
     ),
+    background: Type.Optional(
+      Type.Boolean({
+        description:
+          "Run in the background and return immediately. Use for long-running processes such as dev servers or watchers; redirect output to a file to read it later.",
+      }),
+    ),
   });
   const tools: ToolRegistration[] = [
     read,
@@ -506,21 +512,35 @@ export function createWorkspaceTools(
             description:
               `${bash.description.replace(/ If truncated, full output is saved to a temp file\./, " If truncated, rerun with narrower output (grep, head, tail) to see the rest.")} ` +
               "The working directory is the workspace inside Acode Terminal's Alpine Linux. " +
-              `Commands stop after ${DEFAULT_BASH_TIMEOUT_SECONDS} seconds unless you pass a longer timeout.`,
+              `Commands stop after ${DEFAULT_BASH_TIMEOUT_SECONDS} seconds unless you pass a longer timeout. ` +
+              "Set background to true for a long-running process (a dev server or watcher): it returns at once and keeps running in Acode Terminal, its output is discarded unless redirected, and the timeout does not apply.",
             parameters: bashParameters,
             executionMode: "sequential" as const,
             // Pi's bash has no default timeout, and a runaway command (a `find` over the
             // whole device) would otherwise hold the run until Android kills the app.
-            execute: (
-              args: { command: string; timeout?: number },
+            execute: async (
+              args: { command: string; timeout?: number; background?: boolean },
               api: ToolExecutionApi,
               context: Parameters<typeof bash.execute>[2],
-            ) =>
-              bash.execute(
+            ) => {
+              if (args.background) {
+                const env = api.env as WorkspaceExecutionEnv | undefined;
+                if (!env || typeof env.execBackground !== "function")
+                  throw new Error("Background commands need an Acode Terminal workspace.");
+                const started = await env.execBackground(args.command, undefined, context);
+                if (!started.ok) throw started.error;
+                const text = "Started in the background.";
+                return {
+                  output: [{ type: "text" as const, text }],
+                  structuredOutput: { output: text, truncated: false, exitCode: 0 },
+                };
+              }
+              return bash.execute(
                 { ...args, timeout: args.timeout ?? DEFAULT_BASH_TIMEOUT_SECONDS },
                 api,
                 context,
-              ),
+              );
+            },
           },
         ]
       : []),

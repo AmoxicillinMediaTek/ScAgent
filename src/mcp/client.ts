@@ -40,13 +40,38 @@ type InitializeResult = {
 const PROTOCOL_VERSION = "2025-06-18";
 const CLIENT_INFO = { name: "scagent", version: plugin.version };
 const CONNECT_TIMEOUT_MS = 30_000;
-const CALL_TIMEOUT_MS = 300_000;
+export const MCP_CALL_TIMEOUT_MS = 300_000;
 const LIST_PAGES = 50;
 
+export type McpToolPage = {
+  tools?: McpToolDefinition[];
+  nextCursor?: string;
+};
+
+/** `tools/list` is paginated; this walks every page and drops duplicate names. */
+export async function collectMcpTools(
+  fetchPage: (cursor: string | undefined) => Promise<McpToolPage>,
+): Promise<McpToolDefinition[]> {
+  const tools: McpToolDefinition[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  for (let page = 0; page < LIST_PAGES; page++) {
+    const result = await fetchPage(cursor);
+    for (const tool of result.tools ?? []) {
+      if (!tool || typeof tool.name !== "string" || !tool.name || seen.has(tool.name)) continue;
+      seen.add(tool.name);
+      tools.push(tool);
+    }
+    if (!result.nextCursor) break;
+    cursor = result.nextCursor;
+  }
+  return tools;
+}
+
 /**
- * Minimal Model Context Protocol client over the Streamable HTTP transport: POST JSON-RPC,
- * accepting a JSON or an SSE response, with the session id the server hands out on `initialize`.
- * Streamable HTTP only; stdio servers need a process this WebView does not have.
+ * Model Context Protocol client over the Streamable HTTP transport: POST JSON-RPC, accepting a
+ * JSON or an SSE response, with the session id the server hands out on `initialize`.
+ * Local servers use `McpStdioClient` in stdio.ts instead.
  * shortcut: no legacy HTTP+SSE (2024-11-05) transport, add it if a server you need predates Streamable HTTP.
  */
 export class McpClient {
@@ -84,25 +109,14 @@ export class McpClient {
   }
 
   async listTools(signal?: AbortSignal): Promise<McpToolDefinition[]> {
-    const tools: McpToolDefinition[] = [];
-    const seen = new Set<string>();
-    let cursor: string | undefined;
-    for (let page = 0; page < LIST_PAGES; page++) {
-      const result = await this.#request<{ tools?: McpToolDefinition[]; nextCursor?: string }>(
+    return collectMcpTools((cursor) =>
+      this.#request<McpToolPage>(
         "tools/list",
         cursor ? { cursor } : {},
         signal,
         CONNECT_TIMEOUT_MS,
-      );
-      for (const tool of result.tools ?? []) {
-        if (!tool || typeof tool.name !== "string" || !tool.name || seen.has(tool.name)) continue;
-        seen.add(tool.name);
-        tools.push(tool);
-      }
-      if (!result.nextCursor) break;
-      cursor = result.nextCursor;
-    }
-    return tools;
+      ),
+    );
   }
 
   async callTool(
@@ -114,7 +128,7 @@ export class McpClient {
       "tools/call",
       { name, arguments: args },
       signal,
-      CALL_TIMEOUT_MS,
+      MCP_CALL_TIMEOUT_MS,
     );
   }
 

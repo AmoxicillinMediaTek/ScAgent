@@ -1,7 +1,8 @@
 import type { ToolRegistration } from "@earendil-works/pi-durable";
 import type { ToolExposure } from "../tools/toolSearch";
 import { McpClient, type McpCallResult, type McpToolDefinition } from "./client";
-import { sameMcpServer, type McpServerConfig } from "./config";
+import { mcpServerTarget, sameMcpServer, type McpServerConfig, type McpTransport } from "./config";
+import { McpStdioClient } from "./stdio";
 import { createMcpTool, createReadMcpTool, mcpToolName } from "./tools";
 
 export type McpServerState = "disabled" | "connecting" | "ready" | "error";
@@ -9,6 +10,8 @@ export type McpServerState = "disabled" | "connecting" | "ready" | "error";
 export type McpServerStatus = {
   id: string;
   name: string;
+  transport: McpTransport;
+  /** The HTTP URL, or the npx command for a local server. */
   url: string;
   enabled: boolean;
   state: McpServerState;
@@ -115,7 +118,8 @@ export class McpManager {
       this.#statuses.set(config.id, {
         id: config.id,
         name: config.name,
-        url: config.url,
+        transport: config.transport,
+        url: mcpServerTarget(config),
         enabled: config.enabled,
         state: config.enabled ? "connecting" : "disabled",
         toolCount: 0,
@@ -132,7 +136,8 @@ export class McpManager {
   }
 
   async #connect(config: McpServerConfig): Promise<void> {
-    const client = this.#options.createClient?.(config) ?? new McpClient(config);
+    const client = this.#options.createClient?.(config) ?? createDefaultClient(config);
+    const target = mcpServerTarget(config);
     try {
       await client.connect();
       const tools = await client.listTools();
@@ -157,7 +162,8 @@ export class McpManager {
       this.#statuses.set(config.id, {
         id: config.id,
         name: config.name,
-        url: config.url,
+        transport: config.transport,
+        url: target,
         enabled: true,
         state: "ready",
         toolCount: names.length,
@@ -168,7 +174,8 @@ export class McpManager {
       this.#statuses.set(config.id, {
         id: config.id,
         name: config.name,
-        url: config.url,
+        transport: config.transport,
+        url: target,
         enabled: true,
         state: "error",
         toolCount: 0,
@@ -193,6 +200,10 @@ export class McpManager {
     this.#lastEmitted = serialized;
     this.#options.onChange?.(statuses);
   }
+}
+
+function createDefaultClient(config: McpServerConfig): McpClientLike {
+  return config.transport === "local" ? new McpStdioClient(config) : new McpClient(config);
 }
 
 /** Sanitized names can collide (`a b` and `a_b`); a numeric suffix keeps them distinct. */

@@ -18,7 +18,12 @@ import type { AgentController, CommandPanelData } from "../app/agentController";
 import type { ComposerRequest } from "../app/agentActions";
 import type { Mailbox } from "../core/events";
 import { PERMISSION_MODES } from "../core/schema";
-import { parseMcpHeadersText, type McpServerConfig } from "../mcp/config";
+import {
+  mcpServerTarget,
+  parseMcpHeadersText,
+  type McpServerConfig,
+  type McpTransport,
+} from "../mcp/config";
 import type { McpServerStatus } from "../mcp/manager";
 import type {
   ChatSummary,
@@ -2056,8 +2061,9 @@ function McpServersPanel({
   return (
     <>
       <p class="custom-model-hint">
-        Model Context Protocol servers expose extra tools. The agent loads them with tool_search
-        when a task needs one.
+        Model Context Protocol servers expose extra tools. Remote servers use Streamable HTTP;
+        local ones run an npm package with npx in Acode Terminal. The agent loads their tools with
+        tool_search when a task needs one.
       </p>
       {servers.map((server) => {
         const status = statuses.get(server.id);
@@ -2081,7 +2087,7 @@ function McpServersPanel({
               />
             </label>
             <div class="mcp-server-foot">
-              <code>{server.url}</code>
+              <code>{mcpServerTarget(server)}</code>
               <div class="mcp-server-actions">
                 {failure && (
                   <button
@@ -2153,22 +2159,33 @@ function McpServerForm({
   server?: McpServerConfig;
   onSaved: () => void;
 }) {
+  const [transport, setTransport] = useState<McpTransport>(server?.transport ?? "remote");
   const [name, setName] = useState(server?.name ?? "");
   const [url, setUrl] = useState(server?.url ?? "");
   const [token, setToken] = useState(server ? bearerToken(server.headers) : "");
   const [headers, setHeaders] = useState(server ? headersText(server.headers) : "");
+  const [pkg, setPkg] = useState(server?.package ?? "");
+  const [args, setArgs] = useState(server ? server.args.join("\n") : "");
+  const [env, setEnv] = useState(
+    server && Object.keys(server.env).length ? JSON.stringify(server.env, null, 2) : "",
+  );
   const [error, setError] = useState("");
+  const local = transport === "local";
   const save = () => {
     setError("");
     try {
-      const parsed = headers.trim() ? parseMcpHeadersText(headers) : {};
+      const parsed = !local && headers.trim() ? parseMcpHeadersText(headers) : {};
       const value = token.trim();
       if (value) parsed.Authorization = /^bearer\s+/i.test(value) ? value : `Bearer ${value}`;
       controller.saveMcpServer({
         id: server?.id,
         name,
+        transport,
         url,
         headers: parsed,
+        package: pkg,
+        args,
+        env,
         enabled: server?.enabled,
       });
       showToast(server ? "MCP server updated" : "MCP server added");
@@ -2195,44 +2212,99 @@ function McpServerForm({
         />
       </label>
       <label class="field-label">
-        Server URL
-        <input
-          value={url}
-          placeholder="https://example.com/mcp"
-          inputMode="url"
-          autoCapitalize="none"
-          autoCorrect="off"
-          onInput={(event) => setUrl(event.currentTarget.value)}
-        />
+        Transport
+        <select
+          value={transport}
+          onChange={(event) => setTransport(event.currentTarget.value as McpTransport)}
+        >
+          <option value="remote">Remote · Streamable HTTP</option>
+          <option value="local">Local · npx over stdio</option>
+        </select>
       </label>
-      <label class="field-label">
-        Bearer token (optional)
-        <input
-          type="password"
-          value={token}
-          placeholder={server ? "Bearer token" : "Paste the token; Bearer is added"}
-          autoCapitalize="none"
-          autoCorrect="off"
-          onInput={(event) => setToken(event.currentTarget.value)}
-        />
-      </label>
-      <p class="custom-model-hint">
-        The token is sent as an Authorization Bearer header. Servers that need other headers take
-        them as JSON below.
-      </p>
-      <label class="field-label">
-        Other headers (JSON, optional)
-        <textarea
-          value={headers}
-          placeholder={'{"X-Api-Key": "…"}'}
-          autoCapitalize="none"
-          autoCorrect="off"
-          onInput={(event) => setHeaders(event.currentTarget.value)}
-        />
-      </label>
+      {local ? (
+        <>
+          <label class="field-label">
+            npm package
+            <input
+              value={pkg}
+              placeholder="@modelcontextprotocol/server-filesystem"
+              autoCapitalize="none"
+              autoCorrect="off"
+              onInput={(event) => setPkg(event.currentTarget.value)}
+            />
+          </label>
+          <label class="field-label">
+            Arguments (one per line, optional)
+            <textarea
+              value={args}
+              placeholder="/public"
+              autoCapitalize="none"
+              autoCorrect="off"
+              onInput={(event) => setArgs(event.currentTarget.value)}
+            />
+          </label>
+          <label class="field-label">
+            Environment (JSON, optional)
+            <textarea
+              value={env}
+              placeholder={'{"API_KEY": "…"}'}
+              autoCapitalize="none"
+              autoCorrect="off"
+              onInput={(event) => setEnv(event.currentTarget.value)}
+            />
+          </label>
+          <p class="custom-model-hint">
+            Runs with npx in Acode Terminal's Alpine Linux, which needs Node (`apk add nodejs npm`).
+            The server runs while it is on.
+          </p>
+        </>
+      ) : (
+        <>
+          <label class="field-label">
+            Server URL
+            <input
+              value={url}
+              placeholder="https://example.com/mcp"
+              inputMode="url"
+              autoCapitalize="none"
+              autoCorrect="off"
+              onInput={(event) => setUrl(event.currentTarget.value)}
+            />
+          </label>
+          <label class="field-label">
+            Bearer token (optional)
+            <input
+              type="password"
+              value={token}
+              placeholder={server ? "Bearer token" : "Paste the token; Bearer is added"}
+              autoCapitalize="none"
+              autoCorrect="off"
+              onInput={(event) => setToken(event.currentTarget.value)}
+            />
+          </label>
+          <p class="custom-model-hint">
+            The token is sent as an Authorization Bearer header. Servers that need other headers
+            take them as JSON below.
+          </p>
+          <label class="field-label">
+            Other headers (JSON, optional)
+            <textarea
+              value={headers}
+              placeholder={'{"X-Api-Key": "…"}'}
+              autoCapitalize="none"
+              autoCorrect="off"
+              onInput={(event) => setHeaders(event.currentTarget.value)}
+            />
+          </label>
+        </>
+      )}
       {error && <p class="custom-model-error">{error}</p>}
       <div class="endpoint-actions">
-        <button class="endpoint-save" type="submit" disabled={!name.trim() || !url.trim()}>
+        <button
+          class="endpoint-save"
+          type="submit"
+          disabled={!name.trim() || (local ? !pkg.trim() : !url.trim())}
+        >
           {server ? "Save server" : "Add server"}
         </button>
       </div>

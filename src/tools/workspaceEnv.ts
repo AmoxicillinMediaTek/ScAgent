@@ -17,7 +17,7 @@ import {
 import type { AcodeWorkspace } from "../workspace/acodeWorkspace";
 import { isImagePath } from "../workspace/fileMentions";
 import { describeError, isAbortError } from "./errors";
-import { createTerminalShell } from "./terminalShell";
+import { createTerminalShell, type TerminalShell } from "./terminalShell";
 import { assertTextFile } from "./textFiles";
 
 /**
@@ -194,6 +194,23 @@ export class WorkspaceExecutionEnv implements ExecutionEnv {
         ),
       );
     return this.shell.exec(command, options, context);
+  }
+
+  /** Start a command without waiting for it; it keeps running after the tool call returns. */
+  async execBackground(
+    command: string,
+    options: ShellExecOptions | undefined,
+    context: Context,
+  ): Promise<Result<{ id: string }, ExecutionError>> {
+    const shell = this.shell as TerminalShell | undefined;
+    if (!shell || typeof shell.background !== "function")
+      return err(
+        new ExecutionError(
+          "shell_unavailable",
+          "Background commands need an Acode Terminal workspace.",
+        ),
+      );
+    return shell.background(command, options, context);
   }
 
   async cleanup(context: Context): Promise<void> {

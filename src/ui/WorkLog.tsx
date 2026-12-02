@@ -38,6 +38,7 @@ import { loadDiffViewRuntime } from "../platform/pluginAssets";
 import { editPairs } from "../tools/textEdits";
 import { parseWebSearchOutput } from "../tools/web/format";
 import {
+  bashCommandDetail,
   formatWorkDuration,
   groupWorkEntries,
   parseDirListing,
@@ -652,7 +653,7 @@ function ToolRow({
   };
   // An open bash row shows the whole command instead of one ellipsized line.
   const fullCommand =
-    entry.name === "bash" && open ? stringArg(entry.args, "command", "cmd") : undefined;
+    entry.name === "bash" && open ? bashCommandDetail(entry.args ?? {}, true) : undefined;
   const summary = (tail?: ComponentChildren) => (
     <>
       <span

@@ -1,6 +1,7 @@
 import { expect, test } from "vitest";
 import type { TranscriptMessage as AgentMessage } from "../src/core/types.ts";
 import {
+  bashCommandDetail,
   buildTurns,
   formatMessageDateTime,
   formatMessageTime,
@@ -156,6 +157,14 @@ test("labels common tools", () => {
     label: "Ran command",
     detail: "npm test npm run build",
   });
+  expect(presentTool("bash", { command: "npm run dev", background: true })).toEqual({
+    kind: "terminal",
+    label: "Ran command",
+    detail: "npm run dev (background)",
+  });
+  expect(bashCommandDetail({ command: "npm run dev\n  --host", background: true }, true)).toBe(
+    "npm run dev\n  --host (background)",
+  );
   expect(presentTool("read", { path: "src/a.ts", offset: 10, limit: 31 })).toEqual({
     kind: "read",
     label: "Read file",

@@ -1,22 +1,45 @@
 import type { ToolRegistration } from "@earendil-works/pi-durable";
-import { expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { McpClient } from "../src/mcp/client.ts";
 import {
   finalizeMcpServer,
+  mcpServerTarget,
+  parseMcpArgsText,
   parseMcpHeadersText,
   sanitizeMcpServers,
   type McpServerConfig,
   type McpServerDraft,
 } from "../src/mcp/config.ts";
 import { McpManager } from "../src/mcp/manager.ts";
+import { McpStdioClient, type McpStdioSpawner } from "../src/mcp/stdio.ts";
 import { createEditMcpTool, createMcpTool, mcpToolName } from "../src/mcp/tools.ts";
 import { runTool, type ToolOutput } from "./toolHarness.ts";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 const SERVER: McpServerConfig = {
   id: "docs",
   name: "Docs",
+  transport: "remote",
   url: "https://example.com/mcp",
   headers: { Authorization: "Bearer token" },
+  package: "",
+  args: [],
+  env: {},
+  enabled: true,
+};
+
+const LOCAL: McpServerConfig = {
+  id: "files",
+  name: "Files",
+  transport: "local",
+  url: "",
+  headers: {},
+  package: "@modelcontextprotocol/server-filesystem",
+  args: ["/public"],
+  env: { API_KEY: "secret" },
   enabled: true,
 };
 
@@ -179,6 +202,7 @@ test("the manager registers tools per server and drops them on removal", async (
     {
       id: "docs",
       name: "Docs",
+      transport: "remote",
       url: "https://example.com/mcp",
       enabled: true,
       state: "ready",
@@ -216,13 +240,13 @@ test("read_mcp tells the model which servers and tools are available", async () 
 
   await manager.sync([SERVER]);
   const connected = await runTool(readMcp!, {});
-  expect(text(connected)).toContain("Docs (docs), ready, 1 tool");
+  expect(text(connected)).toContain("Docs (docs), remote, ready, 1 tool");
   expect(text(connected)).toContain("mcp_docs_search");
   expect(text(connected)).toContain("tool_search");
   expect(connected.details).toEqual({ servers: 1, ready: 1 });
 
   await manager.sync([{ ...SERVER, enabled: false }]);
-  expect(text(await runTool(readMcp!, {}))).toContain("Docs (docs), off");
+  expect(text(await runTool(readMcp!, {}))).toContain("Docs (docs), remote, off");
   await manager.dispose();
   expect(registered.size).toBe(0);
 });
@@ -248,8 +272,12 @@ test("edit_mcp updates a server, clears its token, and removes it", async () => 
   expect(saved[0]).toEqual({
     id: "docs",
     name: "Docs API",
+    transport: "remote",
     url: "https://example.com/mcp",
     headers: { "X-Team": "a", Authorization: "Bearer new" },
+    package: "",
+    args: [],
+    env: {},
     enabled: true,
   });
   expect(updated.details).toEqual({ id: "docs", action: "update", enabled: true });
@@ -310,4 +338,220 @@ test("a disabled server is listed but never connected", async () => {
   await manager.sync([{ ...SERVER, enabled: false }]);
   expect(connections).toBe(0);
   expect(manager.statuses()[0]?.state).toBe("disabled");
+});
+
+test("saved settings keep local servers and default old ones to remote", () => {
+  const servers = sanitizeMcpServers([
+    { name: "Docs", url: "https://example.com/mcp" },
+    {
+      name: "Files",
+      transport: "local",
+      package: "@scope/server",
+      args: ["/public"],
+      env: { A: "1" },
+    },
+    { name: "Broken", transport: "local", package: "not a package" },
+  ]);
+  expect(servers.map((server) => [server.transport, server.package])).toEqual([
+    ["remote", ""],
+    ["local", "@scope/server"],
+  ]);
+  expect(mcpServerTarget(servers[1]!)).toBe("npx -y @scope/server /public");
+});
+
+test("a local draft needs a package and parses arguments and environment", () => {
+  const saved = finalizeMcpServer(
+    {
+      name: "Files",
+      transport: "local",
+      package: "@modelcontextprotocol/server-filesystem",
+      args: "/public\n/tmp\n",
+      env: '{"API_KEY": "secret"}',
+    },
+    [],
+  );
+  expect(saved).toMatchObject({
+    transport: "local",
+    url: "",
+    package: "@modelcontextprotocol/server-filesystem",
+    args: ["/public", "/tmp"],
+    env: { API_KEY: "secret" },
+  });
+  expect(() => finalizeMcpServer({ name: "No package", transport: "local" }, [])).toThrow(
+    /npm package/,
+  );
+  expect(parseMcpArgsText(" -y\n\n/x ")).toEqual(["-y", "/x"]);
+});
+
+/** A stand-in local server: answers each request on stdout and records stdin. */
+function fakeStdio(options: { echo?: boolean } = {}) {
+  const written: Array<Record<string, unknown>> = [];
+  let emit: ((line: string) => void) | undefined;
+  let stopped = 0;
+  const spawn: McpStdioSpawner = async (_config, handlers) => {
+    emit = handlers.onStdout;
+    return {
+      write: async (data) => {
+        const message = JSON.parse(data) as Record<string, unknown> & {
+          id?: number;
+          method?: string;
+        };
+        written.push(message);
+        if (message.id === undefined) return;
+        if (options.echo) emit?.(data.trim());
+        const result =
+          message.method === "initialize"
+            ? { protocolVersion: "2025-06-18", serverInfo: { name: "fake-local" } }
+            : message.method === "tools/list"
+              ? { tools: [{ name: "search", inputSchema: { type: "object" } }] }
+              : message.method === "tools/call"
+                ? { content: [{ type: "text", text: "local ok" }] }
+                : {};
+        emit?.(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
+      },
+      stop: async () => {
+        stopped += 1;
+      },
+    };
+  };
+  return {
+    spawn,
+    written,
+    get stopped() {
+      return stopped;
+    },
+    send: (message: Record<string, unknown>) => emit?.(JSON.stringify(message)),
+  };
+}
+
+test("the local client speaks JSON-RPC over stdio and ignores its own echo", async () => {
+  const server = fakeStdio({ echo: true });
+  const client = new McpStdioClient(LOCAL, server.spawn);
+  await client.connect();
+  expect(client.serverInfo?.name).toBe("fake-local");
+  expect((await client.listTools()).map((tool) => tool.name)).toEqual(["search"]);
+
+  const result = await client.callTool("search", { query: "x" });
+  expect(result.content?.[0]?.text).toBe("local ok");
+
+  server.send({ jsonrpc: "2.0", id: 99, method: "ping" });
+  await vi.waitFor(() =>
+    expect(server.written).toContainEqual({ jsonrpc: "2.0", id: 99, result: {} }),
+  );
+
+  await client.close();
+  expect(server.stopped).toBe(1);
+  expect(server.written.filter((message) => message.error)).toEqual([]);
+});
+
+test("a local server starts npx through Acode's executor with its environment", async () => {
+  const started: Array<{ command: string; alpine?: boolean }> = [];
+  const written: string[] = [];
+  const stopped: string[] = [];
+  let deliver: ((type: string, data: string) => void) | undefined;
+  let stopService = 0;
+  vi.stubGlobal("Executor", {
+    start: async (
+      command: string,
+      onData: (type: string, data: string) => void,
+      alpine?: boolean,
+    ) => {
+      started.push({ command, alpine });
+      deliver = onData;
+      return "process-1";
+    },
+    write: async (_id: string, input: string) => {
+      written.push(input);
+      const message = JSON.parse(input) as { id?: number; method?: string };
+      if (message.id === undefined) return "";
+      const result =
+        message.method === "initialize" ? { protocolVersion: "2025-06-18" } : { tools: [] };
+      deliver?.("stdout", JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
+      return "";
+    },
+    stop: async (id: string) => {
+      stopped.push(id);
+      return "";
+    },
+    listProcesses: async () => [],
+    stopService: async () => {
+      stopService += 1;
+      return "";
+    },
+  });
+
+  const client = new McpStdioClient(LOCAL);
+  await client.connect();
+  expect(await client.listTools()).toEqual([]);
+
+  expect(started).toHaveLength(1);
+  expect(started[0]?.alpine).toBe(true);
+  expect(started[0]?.command).toContain("stty -echo");
+  expect(started[0]?.command).toContain("npx");
+  expect(started[0]?.command).toContain("'@modelcontextprotocol/server-filesystem'");
+  expect(started[0]?.command).toContain("'/public'");
+  expect(started[0]?.command).toContain("export API_KEY='secret'");
+  expect(written[0]).toMatch(/}\n$/);
+  expect(JSON.parse(written[0]!).method).toBe("initialize");
+
+  await client.close();
+  expect(stopped).toEqual(["process-1"]);
+  await vi.waitFor(() => expect(stopService).toBe(1));
+});
+
+test("a local server that exits before answering reports its stderr", async () => {
+  const client = new McpStdioClient(LOCAL, async (_config, handlers) => {
+    queueMicrotask(() => {
+      handlers.onStderr("npm ERR! 404 Not Found");
+      handlers.onExit(1);
+    });
+    return { write: () => {}, stop: () => {} };
+  });
+  await expect(client.connect()).rejects.toThrow(/404 Not Found/);
+});
+
+test("the manager reports a local server by its npx command", async () => {
+  const manager = new McpManager({
+    register: () => () => {},
+    createClient: () => ({
+      connect: async () => {},
+      listTools: async () => [],
+      callTool: async () => ({}),
+      close: async () => {},
+    }),
+  });
+  await manager.sync([LOCAL]);
+  expect(manager.statuses()[0]).toMatchObject({
+    transport: "local",
+    url: "npx -y @modelcontextprotocol/server-filesystem /public",
+    state: "ready",
+  });
+  await manager.dispose();
+});
+
+test("edit_mcp switches a server to local", async () => {
+  const drafts: McpServerDraft[] = [];
+  const tool = createEditMcpTool({
+    servers: () => [SERVER],
+    save: (draft) => {
+      drafts.push(draft);
+      return { ...SERVER, transport: "local", package: "pkg" };
+    },
+    remove: () => {},
+  });
+  const result = await runTool(tool, {
+    id: "docs",
+    transport: "local",
+    package: "@scope/server",
+    args: ["/public"],
+    env: { A: "1" },
+  });
+  expect(text(result)).toContain("Docs");
+  expect(drafts[0]).toMatchObject({
+    transport: "local",
+    package: "@scope/server",
+    args: ["/public"],
+    env: { A: "1" },
+    url: "https://example.com/mcp",
+  });
 });

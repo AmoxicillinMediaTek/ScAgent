@@ -84,6 +84,29 @@ test("runs Pi's bash tool in Acode Terminal from the mapped workspace cwd", asyn
   expect(executor.stoppedService).toBe(1);
 });
 
+test("starts a background command without waiting for it or stopping it", async () => {
+  let started = "";
+  let exit: (() => void) | undefined;
+  const executor = fakeExecutor((command, onData) => {
+    started = command;
+    exit = () => onData("exit", "0");
+  });
+  vi.stubGlobal("Executor", executor);
+  const result = await bash("file:///data/user/0/com.foxdebug.acode/files/public", {
+    command: "npm run dev",
+    background: true,
+  });
+
+  expect(started).toContain("npm run dev");
+  expect(result.content[0]?.text).toBe("Started in the background.");
+  expect(result.isError).toBeFalsy();
+  expect(executor.stopped).toEqual([]);
+  expect(executor.stoppedService).toBe(0);
+
+  exit?.();
+  await vi.waitFor(() => expect(executor.stoppedService).toBe(1));
+});
+
 test("reports non-zero exits as tool errors", async () => {
   vi.stubGlobal(
     "Executor",
@@ -157,6 +180,26 @@ test("does not stop the executor service when other terminal processes are alrea
   expect(executor.stoppedService).toBe(0);
 });
 
+test("shows background commands in the approval preview", async () => {
+  const gate = new MutationGate();
+  const pending = gate.request(
+    "bash",
+    { command: "npm run dev", background: true },
+    workspace("file:///data/user/0/com.foxdebug.acode/files/public"),
+    "allow-edits",
+  );
+  await vi.waitFor(() =>
+    expect(gate.pending).toMatchObject({
+      toolName: "bash",
+      title: "Run terminal command",
+      preview: "npm run dev (background)",
+    }),
+  );
+  gate.resolve("deny");
+  await pending;
+  gate.dispose();
+});
+
 test("requires separate shell approval even in allow-edits mode", async () => {
   const gate = new MutationGate();
   const first = gate.request(
@@ -185,7 +228,10 @@ test("requires separate shell approval even in allow-edits mode", async () => {
   gate.dispose();
 });
 
-async function bash(rootUri: string, args: { command: string; timeout?: number }) {
+async function bash(
+  rootUri: string,
+  args: { command: string; timeout?: number; background?: boolean },
+) {
   const ws = workspace(rootUri);
   const env = new WorkspaceExecutionEnv(ws);
   const tool = createWorkspaceTools(ws, { maxWalkFiles: () => 10, bash: true }).find(

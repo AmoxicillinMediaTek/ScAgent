@@ -107,7 +107,10 @@ export class MutationGate {
     args: Record<string, unknown>,
     workspace: AcodeWorkspace,
   ): Promise<string> {
-    if (toolName === "bash") return truncate(String(args.command ?? ""), 2_800);
+    if (toolName === "bash") {
+      const command = truncate(String(args.command ?? ""), 2_800);
+      return args.background === true ? `${command} (background)` : command;
+    }
     if (typeof args.image === "string")
       return `Save image (${args.image}) to ${String(args.path ?? "")}`;
     if (toolName === "delete_path") return this.#deletePreview(args, workspace);

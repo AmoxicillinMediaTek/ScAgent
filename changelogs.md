@@ -1,10 +1,11 @@
 # 0.4.0
 
 - Renamed to **ScAgent** (`scagent.a.code`), with matching commands, prompts, sign-in pages, and sign-in hints.
-- MCP servers: connect Model Context Protocol servers over Streamable HTTP under **MCP servers** in the composer chip, authenticated with a Bearer token or other JSON headers. Their tools are registered as `mcp_<server>_<tool>` and stay deferred until `tool_search` loads one, so large servers cost no tokens per request. Each server shows its state, tool count and error, with on/off and retry.
+- `bash` can start a command in the background with `background: true`, for dev servers and watchers. It returns at once, the process keeps running in Acode Terminal, and its work-log row shows `command (background)`.
+- MCP servers: connect Model Context Protocol servers over Streamable HTTP under **MCP servers** in the composer chip, authenticated with a Bearer token or other JSON headers. Servers can instead run locally: **Local · npx over stdio** installs the npm package with `npx` inside Acode Terminal's Alpine sandbox and speaks JSON-RPC 2.0 over the process's stdin and stdout. Their tools are registered as `mcp_<server>_<tool>` and stay deferred until `tool_search` loads one, so large servers cost no tokens per request. Each server shows its state, tool count and error, with on/off and retry.
 - Registering many tools at once (an MCP server with dozens) rebuilds each chat's tools once per tick instead of once per tool.
 - `read_mcp` lets the agent see which MCP servers are connected, their state and errors, and the tools each one offers.
-- `edit_mcp` lets the agent rename a server, change its URL or Bearer token, switch it on or off, or remove it.
+- `edit_mcp` lets the agent rename a server, switch it between remote and local, change its URL, npm package, arguments or Bearer token, switch it on or off, or remove it.
 - Adding or editing an MCP server opens its own page instead of a form over the list. The form takes a Bearer token and adds the `Authorization` header itself, so no JSON is needed for the common case.
 - The Reasoned box follows the model's thinking as it streams, unless you scroll up to read earlier lines.
 - An open `Ran command` row shows the whole bash command instead of its truncated preview.
